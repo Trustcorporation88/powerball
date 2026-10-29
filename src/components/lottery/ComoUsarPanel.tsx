@@ -433,9 +433,10 @@ export const ComoUsarPanel: React.FC<ComoUsarPanelProps> = ({ lottery, onIrPara 
                 Meus jogos salvos ficam guardados onde?
               </AccordionTrigger>
               <AccordionContent className="text-sm text-muted-foreground leading-relaxed">
-                No seu próprio navegador, por padrão. Limpar os dados do navegador apaga a carteira,
-                então use a exportação em CSV se quiser uma cópia. Com login e servidor configurados,
-                a carteira também sincroniza entre os seus aparelhos.
+                No seu próprio navegador, por padrão. Na Carteira dá para excluir um bilhete, só os
+                que não foram marcados como apostados, ou a carteira inteira. Limpar os dados do
+                navegador também apaga a carteira, então use a exportação em CSV se quiser uma cópia.
+                Com login e servidor configurados, a carteira também sincroniza entre os seus aparelhos.
               </AccordionContent>
             </AccordionItem>
 

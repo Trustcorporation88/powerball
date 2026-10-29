@@ -219,6 +219,12 @@ export async function lotteryRoutes(app: FastifyInstance): Promise<void> {
 
     // A carteira do cliente é a fonte da verdade no momento do sync: o que
     // sumiu lá foi apagado pelo usuário e precisa sumir aqui também.
+    // Lista vazia esvazia a conta. `notIn: []` não é um filtro confiável.
+    if (games.length === 0) {
+      const apagados = await prisma.lotteryWalletGame.deleteMany({ where: { userId } });
+      return { synced: 0, removed: apagados.count };
+    }
+
     const enviados = new Set(games.map((game) => game.id));
 
     const existentes = await prisma.lotteryWalletGame.findMany({

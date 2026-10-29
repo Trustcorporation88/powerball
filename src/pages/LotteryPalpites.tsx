@@ -30,7 +30,7 @@ import {
 import {
   getSavedGames,
   saveGame,
-  removeSavedGame,
+  removeSavedGames,
   replaceSavedGames,
   setConcursoAlvo,
   setConcursoAlvoEmLote,
@@ -513,12 +513,44 @@ export default function LotteryPalpites() {
     toast.success('Jogo salvo na Carteira.');
   };
 
-  const handleRemoveSavedGame = (id: string) => {
-    removeSavedGame(id);
-    const carteira = getSavedGames();
+  const aplicarCarteira = (carteira: UserSavedGame[]) => {
     setSavedGames(carteira);
-    void pushWallet(carteira);
-    toast.info('Jogo removido da carteira.');
+    setEditandoAlvo((atual) => (atual && carteira.some((game) => game.id === atual.id) ? atual : null));
+    void pushWallet(carteira).then((sincronizou) => {
+      if (!sincronizou) {
+        toast.error('A exclusão ficou só neste aparelho. A carteira na nuvem não atualizou.');
+      }
+    });
+  };
+
+  const handleRemoveSavedGame = (id: string) => {
+    if (!window.confirm('Excluir este bilhete da carteira?')) return;
+    aplicarCarteira(removeSavedGames([id]));
+    toast.success('Bilhete excluído da carteira.');
+  };
+
+  const handleExcluirNaoApostados = () => {
+    const alvos = savedGames.filter((game) => !game.isBet);
+    if (alvos.length === 0) {
+      toast.info('Não há bilhetes sem marcação de apostado.');
+      return;
+    }
+    const confirmado = window.confirm(
+      `Excluir ${alvos.length} bilhete(s) que não foram apostados? Os marcados como "Apostado na Lotérica" continuam na carteira.`,
+    );
+    if (!confirmado) return;
+    aplicarCarteira(removeSavedGames(alvos.map((game) => game.id)));
+    toast.success(`${alvos.length} bilhete(s) excluído(s).`);
+  };
+
+  const handleExcluirTodos = () => {
+    if (savedGames.length === 0) return;
+    const confirmado = window.confirm(
+      `Excluir todos os ${savedGames.length} bilhetes da carteira? Não dá para desfazer.`,
+    );
+    if (!confirmado) return;
+    aplicarCarteira(removeSavedGames(savedGames.map((game) => game.id)));
+    toast.success('Carteira esvaziada.');
   };
 
   const handleToggleBet = (id: string) => {
@@ -1770,6 +1802,24 @@ export default function LotteryPalpites() {
                   <Download className="h-3.5 w-3.5 mr-1" />
                   Exportar CSV
                 </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleExcluirNaoApostados}
+                  className="text-xs text-rose-700 border-rose-300 hover:bg-rose-50 dark:text-rose-300 dark:border-rose-800 dark:hover:bg-rose-950/40"
+                >
+                  <Trash2 className="h-3.5 w-3.5 mr-1" />
+                  Excluir não apostados ({savedGames.filter((game) => !game.isBet).length})
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleExcluirTodos}
+                  className="text-xs text-rose-700 border-rose-300 hover:bg-rose-50 dark:text-rose-300 dark:border-rose-800 dark:hover:bg-rose-950/40"
+                >
+                  <Trash2 className="h-3.5 w-3.5 mr-1" />
+                  Excluir todos
+                </Button>
               </>
             )}
             </div>
@@ -1886,7 +1936,8 @@ export default function LotteryPalpites() {
                             size="icon"
                             onClick={() => handleRemoveSavedGame(game.id)}
                             className="h-7 w-7 text-rose-500 hover:text-rose-700"
-                            title="Remover jogo"
+                            title="Excluir este bilhete"
+                            aria-label="Excluir este bilhete"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </Button>

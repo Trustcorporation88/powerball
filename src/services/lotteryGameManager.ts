@@ -63,14 +63,16 @@ export function replaceSavedGames(games: UserSavedGame[]): void {
   }
 }
 
+/** Remove os bilhetes indicados e devolve a carteira que ficou. */
+export function removeSavedGames(gameIds: string[]): UserSavedGame[] {
+  const alvos = new Set(gameIds);
+  const remaining = getSavedGames().filter((game) => !alvos.has(game.id));
+  replaceSavedGames(remaining);
+  return remaining;
+}
+
 export function removeSavedGame(gameId: string) {
-  const current = getSavedGames();
-  const filtered = current.filter((g) => g.id !== gameId);
-  try {
-    localStorage.setItem(SAVED_GAMES_KEY, JSON.stringify(filtered));
-  } catch {
-    // Storage cheio ou bloqueado: a remoção vale só nesta sessão.
-  }
+  removeSavedGames([gameId]);
 }
 
 /** Troca o concurso de um bilhete e descarta a conferência feita para o anterior. */

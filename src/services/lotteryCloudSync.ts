@@ -96,15 +96,17 @@ export async function syncWallet(): Promise<SyncResult> {
 }
 
 /** Envia a carteira local sem baixar antes. Usado após alterações pontuais. */
-export async function pushWallet(games: UserSavedGame[]): Promise<void> {
-  if (!isCloudSyncAvailable()) return;
+export async function pushWallet(games: UserSavedGame[]): Promise<boolean> {
+  if (!isCloudSyncAvailable()) return true;
 
   try {
     await request('/lottery/wallet', {
       method: 'PUT',
       body: JSON.stringify({ games }),
     });
+    return true;
   } catch {
     // Falha de rede não pode travar a carteira local; o próximo sync resolve.
+    return false;
   }
 }
