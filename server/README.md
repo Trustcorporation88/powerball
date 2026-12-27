@@ -39,6 +39,16 @@ O schema muda só por migrations versionadas em `prisma/migrations`. No boot,
 - Nova mudança: edite `schema.prisma`, rode `pnpm prisma migrate dev --name
   descricao` contra um banco local e revise o SQL gerado antes do commit.
 
+## Testes
+
+`pnpm test` compila a API, sobe o servidor de verdade e testa login, sessões,
+limite de tentativas, carteira e CORS. Precisa de um Postgres **local e
+descartável** (o teste recusa qualquer outro endereço):
+
+```bash
+TEST_DATABASE_URL="postgresql://usuario:senha@127.0.0.1:5432/teste" pnpm test
+```
+
 ## Sincronização e alerta
 
 A API busca as seis modalidades a cada `SYNC_INTERVAL_MINUTES`, primeiro na
