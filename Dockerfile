@@ -15,7 +15,7 @@ FROM node:20-bookworm-slim AS runner
 
 WORKDIR /app
 
-RUN npm install -g serve@14.2.4
+RUN npm install -g serve@14.2.8
 
 COPY --from=build /app/dist ./dist
 
