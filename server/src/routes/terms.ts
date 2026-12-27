@@ -18,7 +18,7 @@ const acceptSchema = z.object({
 
 /**
  * O primeiro item do X-Forwarded-For é escrito pelo próprio cliente e pode ser
- * forjado. Com `trustProxy: 1` (index.ts) o Fastify pega o IP que o proxy do
+ * forjado. Com o `trustProxy` de index.ts o Fastify pega o IP que o proxy do
  * Railway viu de fato, que é o que tem valor como prova.
  */
 function clientIp(request: FastifyRequest): string | null {

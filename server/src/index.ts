@@ -16,7 +16,13 @@ async function main(): Promise<void> {
     // O Railway põe exatamente um proxy na frente da API. Confiar só nele faz
     // request.ip ser o IP real do visitante (usado no rate limit e no aceite
     // do termo) sem aceitar X-Forwarded-For forjado pelo próprio cliente.
-    trustProxy: 1,
+    //
+    // É o antigo `trustProxy: 1`, que o Fastify 5.12 passou a ignorar: com ele
+    // todo visitante teria o IP do proxy e dividiria o mesmo limite de login.
+    // Não se confere o endereço do proxy porque o Railway não garante uma
+    // faixa fixa. Isso só é seguro enquanto a API for acessível apenas pelo
+    // domínio do Railway: não crie TCP Proxy para este serviço.
+    trustProxy: (_endereco, salto) => salto === 0,
   });
 
   // 5xx nunca devolve a mensagem crua (erro do Prisma, stack de rede etc.):
