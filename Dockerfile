@@ -23,4 +23,5 @@ ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 EXPOSE 8080
 
+# Cabeçalhos de segurança e cache: o serve lê dist/serve.json (copiado de public/serve.json).
 CMD ["sh", "-c", "serve -s dist -l tcp://0.0.0.0:${PORT:-8080}"]

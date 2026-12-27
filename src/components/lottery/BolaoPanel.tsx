@@ -55,7 +55,7 @@ export const BolaoPanel: React.FC<BolaoPanelProps> = ({ lottery, candidatos, con
     [jogosEscolhidos],
   );
 
-  const totalCotas = participantes.reduce((soma, p) => soma + Math.max(0, p.cotas), 0);
+  const totalCotas = participantes.reduce((soma, p) => soma + Math.max(0, Math.floor(p.cotas) || 0), 0);
 
   const alternarJogo = (id: string) => {
     setSelecionados((atual) =>
@@ -229,7 +229,11 @@ export const BolaoPanel: React.FC<BolaoPanelProps> = ({ lottery, candidatos, con
                   min={1}
                   value={participante.cotas}
                   onChange={(e) =>
-                    atualizarParticipante(participante.id, 'cotas', Number(e.target.value))
+                    atualizarParticipante(
+                      participante.id,
+                      'cotas',
+                      Math.max(0, Math.floor(Number(e.target.value) || 0)),
+                    )
                   }
                   className="w-20"
                   title="Cotas"

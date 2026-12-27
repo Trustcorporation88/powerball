@@ -3,7 +3,7 @@ import { Calculator, CheckCircle2, Layers, Scale, Store } from 'lucide-react';
 
 import { FechamentoPlan, LotteryType } from '@/types/lottery';
 import { LOTTERY_CONFIGS } from '@/constants/lotteryConstants';
-import { getFechamentosByLottery } from '@/services/lotteryFechamento';
+import { getFechamentosByLottery, rotuloDaFaixaGarantida } from '@/services/lotteryFechamento';
 import {
   formatarProbabilidade,
   simularVolante,
@@ -44,8 +44,7 @@ export const SimuladorVolante: React.FC<SimuladorVolanteProps> = ({ lottery, onA
       : `o prêmio máximo (${config.prizeTiers[0]?.label ?? 'faixa principal'})`;
   const m = config.minSelection;
   const fechamentos = simulacao.fechamentos.slice(0, 2);
-  const faixaDe = (hits: number) =>
-    config.prizeTiers.find((t) => t.hits === hits)?.label ?? `${hits} acertos`;
+  const faixaDe = (hits: number) => rotuloDaFaixaGarantida(lottery, hits);
 
   return (
     <div className="space-y-6">

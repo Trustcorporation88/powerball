@@ -216,6 +216,8 @@ export interface FechamentoPlan {
 }
 
 export interface UserSavedGame extends GeneratedGame {
+  /** Momento (ISO) da última alteração; decide conflitos na sincronização com a nuvem. */
+  updatedAt?: string;
   folder?: string;
   notes?: string;
   /** Vínculo com um bolão, quando o jogo faz parte de uma cota coletiva. */
@@ -228,6 +230,8 @@ export interface UserSavedGame extends GeneratedGame {
     prizeLabel?: string;
     /** Melhor resultado no 2º sorteio da Dupla Sena. */
     secondDrawHits?: number;
+    /** Dezenas acertadas no 2º sorteio da Dupla Sena. */
+    secondDrawHitNumbers?: number[];
     extraHit?: boolean;
     /** Prêmio bruto por bilhete informado pela Caixa para a faixa. */
     valorPremio?: number;
@@ -321,24 +325,6 @@ export interface BolaoRateio {
     participante: BolaoParticipant;
     valorDevido: number;
     percentual: number;
-  }>;
-}
-
-export interface BolaoConferencia {
-  concurso: number;
-  premioBruto: number;
-  taxaAdministracao: number;
-  premioLiquido: number;
-  bilhetesPremiados: Array<{
-    game: GeneratedGame;
-    hits: number;
-    hitNumbers: number[];
-    prizeLabel?: string;
-  }>;
-  distribuicao: Array<{
-    participante: BolaoParticipant;
-    cotas: number;
-    valorReceber: number;
   }>;
 }
 

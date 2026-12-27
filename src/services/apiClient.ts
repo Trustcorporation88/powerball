@@ -52,6 +52,23 @@ export function setToken(token: string | null): void {
   }
 }
 
+/** Evento disparado quando o servidor recusa o token (JWT expirado ou revogado). */
+export const SESSAO_EXPIRADA_EVENT = "powerball:sessao-expirada";
+
+/**
+ * Sessão expirada: apaga o token e avisa a aplicação (o AuthContext desloga e
+ * mostra o aviso). Só dispara se havia token, para não repetir o aviso.
+ */
+export function sessaoExpirada(): void {
+  if (!getToken()) return;
+  setToken(null);
+  try {
+    window.dispatchEvent(new Event(SESSAO_EXPIRADA_EVENT));
+  } catch {
+    /* fora do navegador */
+  }
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -62,7 +79,7 @@ export class ApiError extends Error {
 }
 
 interface RequestOptions {
-  method?: "GET" | "POST" | "PUT" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   auth?: boolean;
 }
@@ -82,7 +99,12 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   });
 
   const text = await response.text();
-  const data = text ? JSON.parse(text) : null;
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
 
   if (!response.ok) {
     const message =
@@ -90,9 +112,15 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
         ? String((data as { message: unknown }).message)
         : `Erro ${response.status}`;
 
-    if (response.status === 401) {
-      // Token inválido/expirado: limpa para forçar novo login.
-      setToken(null);
+    // Token inválido/expirado: limpa e avisa para forçar novo login. Um 401 de
+    // login, cadastro ou de troca de e-mail com senha atual é senha errada,
+    // não sessão vencida.
+    const conferiuSenha =
+      path.startsWith("/auth/login") ||
+      path.startsWith("/auth/register") ||
+      (typeof options.body === "object" && options.body !== null && "currentPassword" in options.body);
+    if (response.status === 401 && token && !conferiuSenha) {
+      sessaoExpirada();
     }
 
     throw new ApiError(response.status, message);

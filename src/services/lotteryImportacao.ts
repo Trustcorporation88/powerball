@@ -1,5 +1,5 @@
 import { GeneratedGame, LotteryExtraSelection, LotteryType } from '@/types/lottery';
-import { LOTTERY_CONFIGS } from '@/constants/lotteryConstants';
+import { LOTTERY_CONFIGS, officialBetPrice } from '@/constants/lotteryConstants';
 import { analyzeGame, computeGameScore } from '@/services/lotteryGenerator';
 
 /**
@@ -163,14 +163,21 @@ export function bilhetesImportados(
   lottery: LotteryType,
   concursoAlvo: number,
 ): GeneratedGame[] {
-  const config = LOTTERY_CONFIGS[lottery];
   const agora = new Date().toISOString();
   const lote = Date.now();
 
-  return jogos.map((jogo, idx) => {
+  return jogos.flatMap((jogo, idx) => {
+    // Preço oficial com os trevos marcados (+Milionária). Um jogo fora da
+    // tabela da Caixa não vira bilhete: o custo dele seria inventado.
+    let cost: number;
+    try {
+      cost = officialBetPrice(lottery, jogo.numbers.length, jogo.extra?.trevos?.length);
+    } catch {
+      return [];
+    }
     const analysis = analyzeGame(lottery, jogo.numbers);
     const { score, label } = computeGameScore(analysis);
-    return {
+    const bilhete: GeneratedGame = {
       id: `imp_${lote}_${idx}`,
       lottery,
       numbers: jogo.numbers,
@@ -178,12 +185,13 @@ export function bilhetesImportados(
       strategy: 'random',
       strategyLabel: 'Importado (jogo enviado por você)',
       createdAt: agora,
-      cost: config.priceTable[jogo.numbers.length] ?? config.basePrice,
+      cost,
       score,
       scoreLabel: label,
       analysis,
       isBet: true,
       concursoAlvo,
     };
+    return [bilhete];
   });
 }

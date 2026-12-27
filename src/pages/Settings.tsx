@@ -7,6 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { User, Bell, Shield, Sparkles, CheckCircle2, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
+import { isRemote } from "@/services/apiClient";
 import { getUserPreferences, saveUserPreferences, type UserPreferences } from "@/services/settings";
 import {
   clearDeepSeekApiKey,
@@ -20,6 +21,7 @@ export default function Settings() {
   const { user, updateProfile } = useAuth();
   const [name, setName] = useState(user?.name ?? "");
   const [email, setEmail] = useState(user?.email ?? "");
+  const [senhaAtual, setSenhaAtual] = useState("");
   const [preferences, setPreferences] = useState<UserPreferences>({
     processingAlerts: true,
     weeklyReports: false,
@@ -36,6 +38,7 @@ export default function Settings() {
 
     setName(user.name);
     setEmail(user.email);
+    setSenhaAtual("");
     setPreferences(getUserPreferences(user.email));
   }, [user]);
 
@@ -64,13 +67,27 @@ export default function Settings() {
     toast.info("Chave da IA removida.");
   };
 
+  // Só a conta na nuvem confere a senha; a conta local mora no navegador.
+  const trocouEmail =
+    isRemote() && Boolean(user) && email.trim().toLowerCase() !== user?.email.trim().toLowerCase();
+
   const handleSave = async () => {
     if (!user) {
       return;
     }
 
+    if (trocouEmail && !senhaAtual) {
+      toast.error("Informe a sua senha atual para trocar o e-mail.");
+      return;
+    }
+
     setSaving(true);
-    const result = await updateProfile({ name, email });
+    const result = await updateProfile({
+      name,
+      email,
+      currentPassword: trocouEmail ? senhaAtual : undefined,
+    });
+    setSenhaAtual("");
 
     if (!result.success || !result.user) {
       toast.error(result.message ?? "Não foi possível salvar o perfil");
@@ -108,6 +125,22 @@ export default function Settings() {
               <Input value={email} onChange={(event) => setEmail(event.target.value)} className="mt-1.5" />
             </div>
           </div>
+          {trocouEmail && (
+            <div className="max-w-sm">
+              <Label htmlFor="senha-atual">Senha atual</Label>
+              <Input
+                id="senha-atual"
+                type="password"
+                autoComplete="current-password"
+                value={senhaAtual}
+                onChange={(event) => setSenhaAtual(event.target.value)}
+                className="mt-1.5"
+              />
+              <p className="text-xs text-slate-500 mt-1">
+                Para trocar o e-mail da conta, confirme a sua senha atual.
+              </p>
+            </div>
+          )}
           <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={handleSave} disabled={saving || !user}>
             Salvar Alterações
           </Button>

@@ -20,7 +20,8 @@ interface ConferirJogosDialogProps {
   lottery: LotteryType;
   /** Concursos já carregados da modalidade, do mais novo para o mais antigo. */
   draws: LotteryDraw[];
-  onGuardar: (games: GeneratedGame[]) => void;
+  /** Devolve `false` se a Carteira não conseguiu gravar (a página já avisa o erro). */
+  onGuardar: (games: GeneratedGame[]) => boolean;
 }
 
 interface Conferencia {
@@ -126,15 +127,14 @@ export const ConferirJogosDialog: React.FC<ConferirJogosDialogProps> = ({
 
   const guardar = () => {
     if (!conferencia) return;
-    onGuardar(
-      bilhetesImportados(
-        conferencia.linhas.map((linha) => linha.jogo),
-        lottery,
-        conferencia.concurso,
-      ),
+    const bilhetes = bilhetesImportados(
+      conferencia.linhas.map((linha) => linha.jogo),
+      lottery,
+      conferencia.concurso,
     );
+    if (!onGuardar(bilhetes)) return;
     toast.success(
-      `${conferencia.linhas.length} jogo(s) guardados na Carteira para o concurso ${conferencia.concurso}.`,
+      `${bilhetes.length} jogo(s) guardados na Carteira para o concurso ${conferencia.concurso}.`,
     );
     limpar();
     onOpenChange(false);

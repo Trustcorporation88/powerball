@@ -40,8 +40,15 @@ interface PlanoGerado {
   fixas?: number;
 }
 
-/** Nome da faixa premiada correspondente ao número de acertos. */
-function tierLabel(lottery: LotteryType, hits: number): string {
+/**
+ * Nome da faixa que um fechamento garante, pelo número de acertos.
+ *
+ * Na +Milionária as faixas dependem também dos trevos ("4 acertos + 2
+ * trevos"), e o fechamento só cobre as dezenas: prometer a faixa com trevos
+ * seria prometer o que a matriz não garante. Lá o rótulo é só os acertos.
+ */
+export function rotuloDaFaixaGarantida(lottery: LotteryType, hits: number): string {
+  if (lottery === 'maismilionaria') return `${hits} acertos`;
   const tier = LOTTERY_CONFIGS[lottery].prizeTiers.find((t) => t.hits === hits);
   return tier?.label ?? `${hits} acertos`;
 }
@@ -72,11 +79,13 @@ export function chanceDaGarantia(
 
 function buildPlan(plano: PlanoGerado): FechamentoPlan {
   const config = LOTTERY_CONFIGS[plano.lottery];
+  // Custo de catálogo com o volante mínimo (na +Milionária, 2 trevos). Os
+  // bilhetes gerados recalculam com os trevos escolhidos (`executeFechamento`).
   const custoPorBilhete = officialBetPrice(plano.lottery, plano.numbersPerTicket);
   const totalCost = Math.round(plano.ticketsCount * custoPorBilhete * 100) / 100;
   const comparisonCostFull = officialBetPrice(plano.lottery, plano.totalSelectedNumbers);
 
-  const faixa = tierLabel(plano.lottery, plano.guaranteedHit);
+  const faixa = rotuloDaFaixaGarantida(plano.lottery, plano.guaranteedHit);
   const dezenasSorteadas = config.minSelection;
   const fixas = plano.fixas ?? 0;
   const outras = plano.totalSelectedNumbers - fixas;
@@ -128,40 +137,6 @@ export const FECHAMENTOS_CATALOG: FechamentoPlan[] = (
 
 export function getFechamentosByLottery(lottery: LotteryType): FechamentoPlan[] {
   return FECHAMENTOS_CATALOG.filter((f) => f.lottery === lottery);
-}
-
-/**
- * Confere a garantia de um plano em tempo de execução.
- * Serve de rede de segurança caso o catálogo seja editado à mão algum dia.
- */
-export function verifyFechamento(plan: FechamentoPlan): { ok: boolean; piorCaso: number } {
-  const matrices = plan.matrices ?? [];
-  if (matrices.length === 0) return { ok: false, piorCaso: 0 };
-
-  // Com dezenas fixas a garantia só vale nos cenários em que todas elas saem.
-  const fixas = plan.fixedCount ?? 0;
-  const indices = Array.from({ length: plan.totalSelectedNumbers - fixas }, (_, i) => i + fixas);
-  let pior = Infinity;
-
-  const combinar = (inicio: number, atual: number[]) => {
-    if (atual.length === plan.conditionHit) {
-      let melhor = 0;
-      for (const bilhete of matrices) {
-        const acertos = bilhete.filter((i) => atual.includes(i)).length;
-        if (acertos > melhor) melhor = acertos;
-      }
-      if (melhor < pior) pior = melhor;
-      return;
-    }
-    for (let i = inicio; i < indices.length; i++) {
-      atual.push(indices[i]);
-      combinar(i + 1, atual);
-      atual.pop();
-    }
-  };
-
-  combinar(0, Array.from({ length: fixas }, (_, i) => i));
-  return { ok: pior >= plan.guaranteedHit, piorCaso: pior };
 }
 
 // Aplica a matriz de fechamento sobre as dezenas escolhidas pelo usuário

@@ -20,14 +20,47 @@ import { runBacktest } from '@/services/lotteryBacktest';
 import {
   executeFechamento,
   getFechamentosByLottery,
-  verifyFechamento,
 } from '@/services/lotteryFechamento';
 import { generateLotteryGames } from '@/services/lotteryGenerator';
 import { simularVolante, tamanhosDeVolante } from '@/services/lotterySimulador';
 import { calculateLotteryStats } from '@/services/lotteryHistoricalData';
-import { LotteryDraw, LotteryType } from '@/types/lottery';
+import { FechamentoPlan, LotteryDraw, LotteryType } from '@/types/lottery';
 
 let falhas = 0;
+
+/**
+ * Confere por força bruta a garantia de um plano: todo cenário em que a
+ * condição se cumpre precisa ter um bilhete com a faixa prometida. Com dezenas
+ * fixas a garantia só vale nos cenários em que todas elas saem.
+ */
+function verifyFechamento(plan: FechamentoPlan): { ok: boolean; piorCaso: number } {
+  const matrices = plan.matrices ?? [];
+  if (matrices.length === 0) return { ok: false, piorCaso: 0 };
+
+  const fixas = plan.fixedCount ?? 0;
+  const indices = Array.from({ length: plan.totalSelectedNumbers - fixas }, (_, i) => i + fixas);
+  let pior = Infinity;
+
+  const combinar = (inicio: number, atual: number[]) => {
+    if (atual.length === plan.conditionHit) {
+      let melhor = 0;
+      for (const bilhete of matrices) {
+        const acertos = bilhete.filter((i) => atual.includes(i)).length;
+        if (acertos > melhor) melhor = acertos;
+      }
+      if (melhor < pior) pior = melhor;
+      return;
+    }
+    for (let i = inicio; i < indices.length; i++) {
+      atual.push(indices[i]);
+      combinar(i + 1, atual);
+      atual.pop();
+    }
+  };
+
+  combinar(0, Array.from({ length: fixas }, (_, i) => i));
+  return { ok: pior >= plan.guaranteedHit, piorCaso: pior };
+}
 
 function check(condicao: boolean, descricao: string, detalhe = ''): void {
   if (condicao) {

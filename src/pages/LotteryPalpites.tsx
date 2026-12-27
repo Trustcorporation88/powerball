@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import {
@@ -12,7 +12,7 @@ import {
   LotteryTab,
   UserSavedGame,
 } from '@/types/lottery';
-import { LOTTERY_CONFIGS, LOTTERY_ORDER } from '@/constants/lotteryConstants';
+import { LOTTERY_CONFIGS, LOTTERY_ORDER, officialBetPrice } from '@/constants/lotteryConstants';
 import { getLotteryHistory, type LotterySource } from '@/services/lotteryApiService';
 import { calculateLotteryStats } from '@/services/lotteryHistoricalData';
 import { buildExtraSelection, generateLotteryGames } from '@/services/lotteryGenerator';
@@ -20,6 +20,7 @@ import {
   FECHAMENTOS_CATALOG,
   executeFechamento,
   getFechamentosByLottery,
+  rotuloDaFaixaGarantida,
 } from '@/services/lotteryFechamento';
 import { isCloudSyncAvailable, pushWallet, syncWallet } from '@/services/lotteryCloudSync';
 import {
@@ -29,7 +30,7 @@ import {
 } from '@/services/lotteryNotifications';
 import {
   getSavedGames,
-  saveGame,
+  saveGames,
   removeSavedGames,
   replaceSavedGames,
   setConcursoAlvo,
@@ -124,6 +125,41 @@ function formatarDataHora(iso: string): string {
   return data.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
 }
 
+/** Preço oficial ou `null` se a quantidade não existir na tabela (ex.: logo após trocar de loteria). */
+function precoOuNulo(lottery: LotteryType, dezenas: number, trevos?: number): number | null {
+  try {
+    return officialBetPrice(lottery, dezenas, trevos);
+  } catch {
+    return null;
+  }
+}
+
+function avisarConferidos(conferidos: UserSavedGame[]) {
+  if (conferidos.length === 0) return;
+
+  const premiados = conferidos.filter((game) => game.checkResult?.isWinner);
+  if (premiados.length > 0) {
+    premiados.slice(0, 3).forEach((game) => {
+      toast.success(`Bilhete premiado! ${descreverConferencia(game)}.`, { duration: 10000 });
+    });
+    if (premiados.length > 3) {
+      toast.success(`Mais ${premiados.length - 3} bilhetes premiados na Carteira.`);
+    }
+  } else {
+    const melhor = conferidos.reduce((a, b) =>
+      (b.checkResult?.hits ?? 0) > (a.checkResult?.hits ?? 0) ? b : a,
+    );
+    toast.info(
+      `${conferidos.length} bilhete(s) conferido(s). Nenhum premiado; melhor resultado — ${descreverConferencia(melhor)}.`,
+    );
+  }
+
+  void notificarConferencia(conferidos);
+}
+
+const AVISO_CARTEIRA_CHEIA =
+  'Não foi possível gravar na Carteira: o armazenamento do navegador está cheio ou bloqueado. Exporte em CSV ou libere espaço.';
+
 export default function LotteryPalpites() {
   const navigate = useNavigate();
   const { user, logout } = useAuth();
@@ -169,15 +205,41 @@ export default function LotteryPalpites() {
   const historicosRef = useRef<Partial<Record<LotteryType, { em: number; draws: LotteryDraw[] }>>>({});
   const conferindoRef = useRef(false);
   const conferirDeNovoRef = useRef(false);
+  /** Loteria cujo histórico está sendo pedido; respostas de outra são descartadas. */
+  const loteriaPedidaRef = useRef<LotteryType>(selectedLottery);
 
   // Modal Raio-X
   const [inspectGame, setInspectGame] = useState<GeneratedGame | null>(null);
 
   const config = LOTTERY_CONFIGS[selectedLottery];
 
+  const loadLotteryData = useCallback(async (lottery: LotteryType) => {
+    loteriaPedidaRef.current = lottery;
+    setLoadingDraw(true);
+    try {
+      const history = await getLotteryHistory(lottery);
+      historicosRef.current[lottery] = { em: Date.now(), draws: history.draws };
+      // Trocou de loteria durante a busca: esta resposta não vale mais.
+      if (loteriaPedidaRef.current !== lottery) return;
+      setDraws(history.draws);
+      setLatestDraw(history.draws[0] ?? null);
+      setFonteDados({ source: history.source, em: history.lastUpdated });
+      setStats(calculateLotteryStats(lottery, history.draws));
+    } catch {
+      if (loteriaPedidaRef.current === lottery) toast.error('Erro ao conectar com dados da Caixa');
+    } finally {
+      if (loteriaPedidaRef.current === lottery) setLoadingDraw(false);
+    }
+  }, []);
+
   // Carrega concursos e calcula estatísticas ao alternar loteria
   useEffect(() => {
-    loadLotteryData(selectedLottery);
+    // Nada da loteria anterior pode sobrar na tela nem virar concurso de bilhete.
+    setDraws([]);
+    setStats(null);
+    setLatestDraw(null);
+    setFonteDados(null);
+    void loadLotteryData(selectedLottery);
     setNumbersCount(LOTTERY_CONFIGS[selectedLottery].minSelection);
     setFixedNumbers([]);
     setExcludedNumbers([]);
@@ -192,80 +254,14 @@ export default function LotteryPalpites() {
     if (fechamentos.length > 0) {
       setSelectedFechamento(fechamentos[0]);
     }
-  }, [selectedLottery]);
-
-  // Recarrega jogos salvos
-  useEffect(() => {
-    setSavedGames(getSavedGames());
-    marcarVisita();
-
-    // Quem ativou os avisos é notificado dos concursos que saíram enquanto o
-    // app estava fechado.
-    void verificarNovosResultados();
-
-    // Com login e backend configurados, a carteira acompanha o usuário entre
-    // os aparelhos. Sem isso o site segue funcionando só com o armazenamento local.
-    if (isCloudSyncAvailable()) {
-      void syncWallet().then((resultado) => {
-        if (resultado.status === 'sincronizado' && resultado.games) {
-          setSavedGames(resultado.games);
-          void conferirAgora();
-        }
-      });
-    }
-
-    void buscarStatusDados().then(setStatusDados);
-  }, []);
-
-  // Cada histórico novo pode completar a conferência de bilhetes pendentes.
-  useEffect(() => {
-    if (draws.length > 0) void conferirAgora();
-  }, [draws]);
-
-  const loadLotteryData = async (lottery: LotteryType) => {
-    setLoadingDraw(true);
-    try {
-      const history = await getLotteryHistory(lottery);
-      historicosRef.current[lottery] = { em: Date.now(), draws: history.draws };
-      setDraws(history.draws);
-      setLatestDraw(history.draws[0] ?? null);
-      setFonteDados({ source: history.source, em: history.lastUpdated });
-      setStats(calculateLotteryStats(lottery, history.draws));
-    } catch {
-      toast.error('Erro ao conectar com dados da Caixa');
-    } finally {
-      setLoadingDraw(false);
-    }
-  };
-
-  const avisarConferidos = (conferidos: UserSavedGame[]) => {
-    if (conferidos.length === 0) return;
-
-    const premiados = conferidos.filter((game) => game.checkResult?.isWinner);
-    if (premiados.length > 0) {
-      premiados.slice(0, 3).forEach((game) => {
-        toast.success(`Bilhete premiado! ${descreverConferencia(game)}.`, { duration: 10000 });
-      });
-      if (premiados.length > 3) {
-        toast.success(`Mais ${premiados.length - 3} bilhetes premiados na Carteira.`);
-      }
-    } else {
-      const melhor = conferidos.reduce((a, b) =>
-        (b.checkResult?.hits ?? 0) > (a.checkResult?.hits ?? 0) ? b : a,
-      );
-      toast.info(
-        `${conferidos.length} bilhete(s) conferido(s). Nenhum premiado; melhor resultado — ${descreverConferencia(melhor)}.`,
-      );
-    }
-
-    void notificarConferencia(conferidos);
-  };
+  }, [selectedLottery, loadLotteryData]);
 
   /**
    * Confere os bilhetes cujo sorteio já saiu, em todas as modalidades da
    * Carteira. Busca o histórico só das modalidades com bilhete pendente.
+   * Só usa refs e funções estáveis, por isso a identidade não muda.
    */
-  const conferirAgora = async () => {
+  const conferirAgora = useCallback(async function conferir(): Promise<void> {
     if (conferindoRef.current) {
       conferirDeNovoRef.current = true;
       return;
@@ -297,12 +293,19 @@ export default function LotteryPalpites() {
       const porId = new Map(resultado.carteira.map((game) => [game.id, game]));
       const atual = getSavedGames().map((game) => {
         const conferido = porId.get(game.id);
-        if (!conferido) return game;
+        if (!conferido || conferido === game) return game;
         if (game.concursoAlvo && game.concursoAlvo !== conferido.concursoAlvo) return game;
+        if (
+          game.concursoAlvo === conferido.concursoAlvo &&
+          game.checkResult?.conferidoEm === conferido.checkResult?.conferidoEm
+        ) {
+          return game;
+        }
         return {
           ...game,
           concursoAlvo: conferido.concursoAlvo,
           checkResult: conferido.checkResult,
+          updatedAt: conferido.updatedAt ?? new Date().toISOString(),
         };
       });
 
@@ -316,16 +319,73 @@ export default function LotteryPalpites() {
       conferindoRef.current = false;
       if (conferirDeNovoRef.current) {
         conferirDeNovoRef.current = false;
-        void conferirAgora();
+        void conferir();
       }
     }
-  };
+  }, []);
+
+  // Recarrega jogos salvos
+  useEffect(() => {
+    setSavedGames(getSavedGames());
+    marcarVisita();
+
+    // Quem ativou os avisos é notificado dos concursos que saíram enquanto o
+    // app estava fechado.
+    void verificarNovosResultados();
+
+    // Com login e backend configurados, a carteira acompanha o usuário entre
+    // os aparelhos. Sem isso o site segue funcionando só com o armazenamento local.
+    if (isCloudSyncAvailable()) {
+      void syncWallet().then((resultado) => {
+        if (resultado.status === 'sincronizado' && resultado.games) {
+          setSavedGames(resultado.games);
+          void conferirAgora();
+        }
+      });
+    }
+
+    void buscarStatusDados().then(setStatusDados);
+  }, [conferirAgora]);
+
+  // Cada histórico novo pode completar a conferência de bilhetes pendentes.
+  useEffect(() => {
+    if (draws.length > 0) void conferirAgora();
+  }, [draws, conferirAgora]);
+
+  /** Os concursos e estatísticas na tela são da loteria selecionada (não da anterior). */
+  const dadosProntos = stats !== null && draws.length > 0 && draws[0].loteria === selectedLottery;
+  /** Próximo concurso aberto da loteria selecionada, ou `null` enquanto os dados não chegam. */
+  const proximoConcurso = dadosProntos ? proximoConcursoAberto(draws) : null;
 
   /** Marca os bilhetes com o concurso que ainda está aberto para apostas. */
   const comConcursoAlvo = (games: GeneratedGame[]): GeneratedGame[] => {
-    const alvo = proximoConcursoAberto(draws);
+    const alvo = proximoConcurso;
     if (!alvo) return games;
     return games.map((game) => ({ ...game, concursoAlvo: game.concursoAlvo ?? alvo }));
+  };
+
+  // +Milionária: trevos extras multiplicam o preço; o gerador completa até o mínimo de 2.
+  const trevosNoPreco = config.extraField?.key === 'trevos'
+    ? Math.max(extraSelection?.trevos?.length ?? 0, config.extraField.minSelection)
+    : undefined;
+
+  /** Exclusões permitidas: o volante precisa manter dezenas livres para fechar o bilhete. */
+  const maxExcluidas = config.totalNumbers - numbersCount;
+
+  // Ao mudar o tamanho do bilhete, ajusta fixas e exclusões que deixaram de caber.
+  const handleNumbersCountChange = (quantidade: number) => {
+    setNumbersCount(quantidade);
+    const limiteExcluidas = config.totalNumbers - quantidade;
+    if (excludedNumbers.length > limiteExcluidas) {
+      setExcludedNumbers(excludedNumbers.slice(0, Math.max(0, limiteExcluidas)));
+      toast.warning(
+        `Com ${quantidade} dezenas no bilhete dá para excluir no máximo ${limiteExcluidas}. As últimas exclusões foram desfeitas.`,
+      );
+    }
+    if (fixedNumbers.length > quantidade - 1) {
+      setFixedNumbers(fixedNumbers.slice(0, Math.max(0, quantidade - 1)));
+      toast.warning(`Com ${quantidade} dezenas dá para fixar no máximo ${quantidade - 1}.`);
+    }
   };
 
   // Manipulação de dezenas fixas e excluídas no seletor
@@ -352,6 +412,13 @@ export default function LotteryPalpites() {
     // Modo Gerador: clique alterna entre Livre -> Fixa (Verde) -> Excluída (Vermelho) -> Livre
     if (fixedNumbers.includes(num)) {
       setFixedNumbers(fixedNumbers.filter((n) => n !== num));
+      // Sem dezenas livres suficientes o bilhete não fecha: a fixa volta a ser livre.
+      if (excludedNumbers.length >= maxExcluidas) {
+        toast.warning(
+          `Você pode excluir no máximo ${maxExcluidas} dezenas num bilhete de ${numbersCount}.`,
+        );
+        return;
+      }
       setExcludedNumbers([...excludedNumbers, num]);
     } else if (excludedNumbers.includes(num)) {
       setExcludedNumbers(excludedNumbers.filter((n) => n !== num));
@@ -366,13 +433,14 @@ export default function LotteryPalpites() {
 
   // Dispara geração inteligente de palpites
   const handleGenerate = () => {
-    if (!stats) return;
+    if (!stats || !dadosProntos) return;
+    const lottery = selectedLottery;
     setIsGenerating(true);
 
     setTimeout(() => {
       try {
         const results = generateLotteryGames(
-          selectedLottery,
+          lottery,
           {
             strategy,
             numbersCount,
@@ -383,14 +451,17 @@ export default function LotteryPalpites() {
           },
           stats
         );
+        // Trocou de loteria nos 200 ms de espera: descarta o lote.
+        if (loteriaPedidaRef.current !== lottery) return;
         const comAlvo = comConcursoAlvo(results);
         setGeneratedGames(comAlvo);
-        guardarNaCarteira(comAlvo);
-        toast.success(
-          `${results.length} jogos gerados e guardados na Carteira. Você encontra eles na aba Carteira.`,
-        );
-      } catch (err: any) {
-        toast.error(err.message || 'Erro ao gerar palpites');
+        if (guardarNaCarteira(comAlvo)) {
+          toast.success(
+            `${results.length} jogos gerados e guardados na Carteira. Você encontra eles na aba Carteira.`,
+          );
+        }
+      } catch (err) {
+        toast.error(err instanceof Error && err.message ? err.message : 'Erro ao gerar palpites');
       } finally {
         setIsGenerating(false);
       }
@@ -399,7 +470,7 @@ export default function LotteryPalpites() {
 
   // Dispara geração de Fechamento Matemático
   const handleGenerateFechamento = () => {
-    if (!selectedFechamento || !stats) return;
+    if (!selectedFechamento || !stats || !dadosProntos) return;
 
     if (fechamentoPool.length !== selectedFechamento.totalSelectedNumbers) {
       toast.error(
@@ -415,12 +486,13 @@ export default function LotteryPalpites() {
         executeFechamento(selectedFechamento, fechamentoPool, stats, extra, fechamentoFixas),
       );
       setFechamentoGames(tickets);
-      guardarNaCarteira(tickets);
-      toast.success(
-        `Fechamento de ${tickets.length} bilhetes guardado na Carteira. Garantia de ${selectedFechamento.guaranteedHit} pontos.`,
-      );
-    } catch (err: any) {
-      toast.error(err.message || 'Erro ao gerar fechamento');
+      if (guardarNaCarteira(tickets)) {
+        toast.success(
+          `Fechamento de ${tickets.length} bilhetes guardado na Carteira. Garantia de ${selectedFechamento.guaranteedHit} pontos.`,
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error && err.message ? err.message : 'Erro ao gerar fechamento');
     }
   };
 
@@ -456,23 +528,19 @@ export default function LotteryPalpites() {
     );
   };
 
-  const nomeDaFaixa = (hits: number) =>
-    selectedLottery === 'maismilionaria'
-      ? `${hits} acertos`
-      : LOTTERY_CONFIGS[selectedLottery].prizeTiers.find((t) => t.hits === hits)?.label ?? `${hits} acertos`;
+  const nomeDaFaixa = (hits: number) => rotuloDaFaixaGarantida(selectedLottery, hits);
   const premioMaximoDoVolante =
     selectedLottery === 'maismilionaria'
       ? 'os 6 acertos'
       : `o prêmio máximo (${LOTTERY_CONFIGS[selectedLottery].prizeTiers[0]?.label ?? 'faixa principal'})`;
 
   const gruposDeFechamento = (() => {
-    const tiers = LOTTERY_CONFIGS[selectedLottery].prizeTiers;
     const grupos = new Map<string, { chave: string; rotulo: string; ordem: number; planos: FechamentoPlan[] }>();
     for (const plano of getFechamentosByLottery(selectedLottery)) {
       const fixas = (plano.fixedCount ?? 0) > 0;
       const chave = fixas ? 'fixas' : `g${plano.guaranteedHit}`;
       if (!grupos.has(chave)) {
-        const faixa = tiers.find((t) => t.hits === plano.guaranteedHit)?.label ?? `${plano.guaranteedHit} acertos`;
+        const faixa = nomeDaFaixa(plano.guaranteedHit);
         grupos.set(chave, {
           chave,
           rotulo: fixas ? 'Com dezenas fixas' : `Garante ${faixa}`,
@@ -499,18 +567,23 @@ export default function LotteryPalpites() {
   const grupoAtivo =
     gruposDeFechamento.find((g) => g.chave === chaveDoPlano(selectedFechamento)) ?? gruposDeFechamento[0];
 
-  const guardarNaCarteira = (games: GeneratedGame[]) => {
-    if (games.length === 0) return;
-    games.forEach((game) => saveGame(game));
+  /** Grava na Carteira; se o navegador recusar, avisa e devolve `false`. */
+  const guardarNaCarteira = (games: GeneratedGame[]): boolean => {
+    if (games.length === 0) return true;
+    const gravou = saveGames(games);
     const carteira = getSavedGames();
     setSavedGames(carteira);
+    if (!gravou) {
+      toast.error(AVISO_CARTEIRA_CHEIA, { duration: 10000 });
+      return false;
+    }
     void pushWallet(carteira);
+    return true;
   };
 
   // Salvar jogo na carteira
   const handleSaveGame = (game: GeneratedGame) => {
-    guardarNaCarteira([game]);
-    toast.success('Jogo salvo na Carteira.');
+    if (guardarNaCarteira([game])) toast.success('Jogo salvo na Carteira.');
   };
 
   const aplicarCarteira = (carteira: UserSavedGame[]) => {
@@ -575,7 +648,7 @@ export default function LotteryPalpites() {
     toast.success(`Bilhete vinculado ao concurso ${concurso}.`);
   };
 
-  const handleGuardarImportados = (games: GeneratedGame[]) => {
+  const handleGuardarImportados = (games: GeneratedGame[]): boolean => {
     const chave = (game: GeneratedGame) =>
       `${game.lottery}:${game.concursoAlvo}:${game.numbers.join(',')}`;
     const existentes = new Set(savedGames.map(chave));
@@ -583,8 +656,9 @@ export default function LotteryPalpites() {
     if (novos.length < games.length) {
       toast.info(`${games.length - novos.length} jogo(s) já estavam na Carteira para esse concurso.`);
     }
-    guardarNaCarteira(novos);
+    const gravou = guardarNaCarteira(novos);
     void conferirAgora();
+    return gravou;
   };
 
   const passaNoFiltroCarteira = (game: UserSavedGame) => {
@@ -603,7 +677,7 @@ export default function LotteryPalpites() {
   );
 
   const handleAlterarConcursoEmLote = () => {
-    const concurso = Number(alvoEmLote || proximoConcursoAberto(draws));
+    const concurso = Number(alvoEmLote || proximoConcurso);
     if (!Number.isInteger(concurso) || concurso <= 0) {
       toast.error('Informe o número do concurso.');
       return;
@@ -630,11 +704,18 @@ export default function LotteryPalpites() {
 
   // Compartilhar WhatsApp — também grava na Carteira, senão o envio some ao sair.
   const handleShareWhatsApp = (games: GeneratedGame[]) => {
-    guardarNaCarteira(games);
+    const gravou = guardarNaCarteira(games);
     const text = formatGamesForWhatsApp(games, `${config.fullName} - ${games.length} Jogos`);
     const url = `https://api.whatsapp.com/send?text=${encodeURIComponent(text)}`;
-    window.open(url, '_blank');
-    toast.success(`${games.length} jogos guardados na Carteira e enviados no WhatsApp.`);
+    window.open(url, '_blank', 'noopener,noreferrer');
+    if (gravou) toast.success(`${games.length} jogos guardados na Carteira e enviados no WhatsApp.`);
+  };
+
+  /** Próximo concurso aberto da modalidade do bilhete, se o histórico dela estiver carregado. */
+  const proximoConcursoDoBilhete = (lottery: LotteryType): number | null => {
+    if (lottery === selectedLottery) return proximoConcurso;
+    const historico = historicosRef.current[lottery]?.draws;
+    return historico?.length ? proximoConcursoAberto(historico) : null;
   };
 
   return (
@@ -976,7 +1057,7 @@ export default function LotteryPalpites() {
                     </label>
                     <Select
                       value={String(numbersCount)}
-                      onValueChange={(v) => setNumbersCount(Number(v))}
+                      onValueChange={(v) => handleNumbersCountChange(Number(v))}
                     >
                       <SelectTrigger>
                         <SelectValue />
@@ -987,7 +1068,7 @@ export default function LotteryPalpites() {
                           (_, i) => config.minSelection + i
                         ).map((qty) => (
                           <SelectItem key={qty} value={String(qty)}>
-                            {qty} números (R$ {(config.priceTable[qty] || 0).toFixed(2)})
+                            {qty} números (R$ {(precoOuNulo(selectedLottery, qty, trevosNoPreco) ?? 0).toFixed(2)})
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -1020,7 +1101,7 @@ export default function LotteryPalpites() {
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between">
                   <span className="text-xs text-muted-foreground">Investimento Estimado:</span>
                   <span className="font-bold text-base text-emerald-600">
-                    R$ {((config.priceTable[numbersCount] || 0) * gamesCount).toFixed(2)}
+                    R$ {((precoOuNulo(selectedLottery, numbersCount, trevosNoPreco) ?? 0) * gamesCount).toFixed(2)}
                   </span>
                 </div>
 
@@ -1034,11 +1115,15 @@ export default function LotteryPalpites() {
 
                 <Button
                   onClick={handleGenerate}
-                  disabled={isGenerating || !stats}
+                  disabled={isGenerating || !dadosProntos}
                   className="w-full bg-powerball-gold hover:bg-powerball-gold-dark text-powerball-navy hover:text-white font-bold py-6 text-base shadow-md"
                 >
                   <Sparkles className="h-5 w-5 mr-2" />
-                  {isGenerating ? 'Calculando Probabilidades...' : 'Gerar Palpites Inteligentes'}
+                  {isGenerating
+                    ? 'Calculando Probabilidades...'
+                    : dadosProntos
+                      ? 'Gerar Palpites Inteligentes'
+                      : `Carregando dados da ${config.name}...`}
                 </Button>
               </CardContent>
             </Card>
@@ -1144,7 +1229,7 @@ export default function LotteryPalpites() {
                     variant="outline"
                     size="sm"
                     onClick={() => {
-                      guardarNaCarteira(generatedGames);
+                      if (!guardarNaCarteira(generatedGames)) return;
                       toast.success(`${generatedGames.length} jogos na Carteira.`);
                       setActiveTab('carteira');
                     }}
@@ -1523,7 +1608,7 @@ export default function LotteryPalpites() {
 
                   <Button
                     onClick={handleGenerateFechamento}
-                    disabled={fechamentoPool.length !== selectedFechamento.totalSelectedNumbers}
+                    disabled={fechamentoPool.length !== selectedFechamento.totalSelectedNumbers || !dadosProntos}
                     className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-6 text-base shadow-md"
                   >
                     <Layers className="h-5 w-5 mr-2" />
@@ -1562,7 +1647,7 @@ export default function LotteryPalpites() {
                     variant="outline"
                     size="sm"
                     onClick={() => {
-                      guardarNaCarteira(fechamentoGames);
+                      if (!guardarNaCarteira(fechamentoGames)) return;
                       toast.success(`${fechamentoGames.length} bilhetes na Carteira.`);
                       setActiveTab('carteira');
                     }}
@@ -1715,7 +1800,7 @@ export default function LotteryPalpites() {
               ...fechamentoGames,
               ...savedGames.filter((game) => game.lottery === selectedLottery),
             ]}
-            concursoAlvo={proximoConcursoAberto(draws) ?? undefined}
+            concursoAlvo={proximoConcurso ?? undefined}
           />
         </TabsContent>
 
@@ -1829,7 +1914,7 @@ export default function LotteryPalpites() {
             open={conferirAberto}
             onOpenChange={setConferirAberto}
             lottery={selectedLottery}
-            draws={draws}
+            draws={dadosProntos ? draws : []}
             onGuardar={handleGuardarImportados}
           />
 
@@ -1874,7 +1959,7 @@ export default function LotteryPalpites() {
                 type="number"
                 min={1}
                 value={alvoEmLote}
-                placeholder={String(proximoConcursoAberto(draws) ?? '')}
+                placeholder={String(proximoConcurso ?? '')}
                 onChange={(evento) => setAlvoEmLote(evento.target.value)}
                 className="w-24 h-7 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-transparent px-2"
                 aria-label="Número do concurso para todos os bilhetes"
@@ -1952,7 +2037,9 @@ export default function LotteryPalpites() {
                             number={n}
                             lottery={game.lottery}
                             selected
-                            isHit={check?.hitNumbers.includes(n)}
+                            isHit={
+                              check?.hitNumbers.includes(n) || check?.secondDrawHitNumbers?.includes(n)
+                            }
                             size="sm"
                           />
                         ))}
@@ -2012,7 +2099,7 @@ export default function LotteryPalpites() {
                               onClick={() =>
                                 setEditandoAlvo({
                                   id: game.id,
-                                  valor: String(game.concursoAlvo ?? proximoConcursoAberto(draws) ?? ''),
+                                  valor: String(game.concursoAlvo ?? proximoConcursoDoBilhete(game.lottery) ?? ''),
                                 })
                               }
                             >

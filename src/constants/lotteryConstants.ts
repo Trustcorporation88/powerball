@@ -305,7 +305,8 @@ export function combinations(n: number, k: number): number {
 }
 
 /**
- * Preço oficial da aposta. Para a +Milionária, trevos adicionais multiplicam
+ * Preço oficial da aposta. Lança erro para quantidade de dezenas (ou trevos)
+ * fora da tabela oficial. Para a +Milionária, trevos adicionais multiplicam
  * o número de apostas simples embutidas no bilhete.
  */
 export function officialBetPrice(
@@ -314,10 +315,20 @@ export function officialBetPrice(
   extraCount?: number,
 ): number {
   const config = LOTTERY_CONFIGS[lottery];
-  const base = config.priceTable[numbersCount] ?? config.priceTable[config.minSelection];
+  const base = config.priceTable[numbersCount];
+  // Cair no preço mínimo escondia bilhetes inválidos com custo errado.
+  if (base === undefined) {
+    throw new Error(
+      `A ${config.name} aceita de ${config.minSelection} a ${config.maxSelection} dezenas (recebeu ${numbersCount}).`,
+    );
+  }
 
   if (lottery === 'maismilionaria') {
     const trevos = extraCount ?? config.extraField?.minSelection ?? 2;
+    const { minSelection = 2, maxSelection = 6 } = config.extraField ?? {};
+    if (!Number.isInteger(trevos) || trevos < minSelection || trevos > maxSelection) {
+      throw new Error(`A +Milionária aceita de ${minSelection} a ${maxSelection} trevos (recebeu ${trevos}).`);
+    }
     const multiplicador = combinations(trevos, 2) || 1;
     return Math.round(base * multiplicador * 100) / 100;
   }
