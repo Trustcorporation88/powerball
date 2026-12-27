@@ -80,7 +80,7 @@ export interface RelatorioTransparencia {
   nome: string;
   geradoEm: string;
   bilhetesConferidos: number;
-  /** Gravados depois do horário do sorteio: não contam. */
+  /** Gravados depois do horário do sorteio, ou fora das regras do volante: não contam. */
   bilhetesDescartados: number;
   bilhetesAguardando: number;
   usuarios: number;
@@ -92,13 +92,34 @@ export interface RelatorioTransparencia {
 
 const CACHE_MS = 10 * 60 * 1000;
 const cache = new Map<Lottery, { em: number; relatorio: RelatorioTransparencia }>();
+/**
+ * Cálculo em andamento por modalidade. A rota é pública: quando o cache vence,
+ * cem visitas ao mesmo tempo disparariam cem varreduras da carteira inteira.
+ * Assim todas esperam a mesma (single-flight).
+ */
+const emCalculo = new Map<Lottery, Promise<RelatorioTransparencia>>();
 
 export async function relatorioTransparencia(lottery: Lottery): Promise<RelatorioTransparencia> {
   const guardado = cache.get(lottery);
   if (guardado && Date.now() - guardado.em < CACHE_MS) return guardado.relatorio;
 
+  const atual = emCalculo.get(lottery);
+  if (atual) return atual;
+
+  const tarefa = calcularRelatorio(lottery)
+    .then((relatorio) => {
+      cache.set(lottery, { em: Date.now(), relatorio });
+      return relatorio;
+    })
+    .finally(() => emCalculo.delete(lottery));
+  emCalculo.set(lottery, tarefa);
+  return tarefa;
+}
+
+async function calcularRelatorio(lottery: Lottery): Promise<RelatorioTransparencia> {
   const bilhetes = await prisma.lotteryWalletGame.findMany({
-    where: { lottery, concursoAlvo: { not: null } },
+    // Bilhetes excluídos (lápides da sincronização) não contam.
+    where: { lottery, concursoAlvo: { not: null }, deletedAt: null },
     select: {
       userId: true,
       numbers: true,
@@ -147,8 +168,24 @@ export async function relatorioTransparencia(lottery: Lottery): Promise<Relatori
       continue;
     }
 
-    const numeros = Array.isArray(bilhete.numbers) ? (bilhete.numbers as number[]) : [];
+    // Dezenas repetidas contariam o mesmo acerto duas vezes. A carteira já
+    // recusa, mas bilhetes gravados antes da validação ainda podem ter.
+    const numeros = Array.isArray(bilhete.numbers)
+      ? Array.from(new Set(bilhete.numbers as number[]))
+      : [];
     if (numeros.length === 0) continue;
+
+    // Bilhete fora do volante (ex.: as 60 dezenas da Mega) acertaria tudo.
+    // Gravados antes da validação da carteira ficam fora do placar.
+    const { total, minAposta, maxAposta } = UNIVERSO[lottery];
+    if (
+      numeros.length < minAposta ||
+      numeros.length > maxAposta ||
+      numeros.some((n) => !Number.isInteger(n) || n < 1 || n > total)
+    ) {
+      descartados++;
+      continue;
+    }
 
     const primeiro = new Set(Array.isArray(sorteio.dezenas) ? (sorteio.dezenas as number[]) : []);
     const segundo = new Set(Array.isArray(sorteio.dezenas2) ? (sorteio.dezenas2 as number[]) : []);
@@ -215,6 +252,5 @@ export async function relatorioTransparencia(lottery: Lottery): Promise<Relatori
     estrategias,
   };
 
-  cache.set(lottery, { em: Date.now(), relatorio });
   return relatorio;
 }

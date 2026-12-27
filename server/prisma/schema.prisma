@@ -17,11 +17,14 @@ model User {
   passwordHash String
   role         String   @default("user")
   createdAt    DateTime @default(now())
+  /// Vai no payload do JWT. Incrementar invalida todos os tokens já emitidos
+  /// (redefinição de senha, troca de e-mail): o authGuard recusa versão antiga.
+  tokenVersion Int      @default(0)
 
-  projects     Project[]
-  lotteryGames LotteryWalletGame[]
+  projects        Project[]
+  lotteryGames    LotteryWalletGame[]
   termAcceptances LotteryTermAcceptance[]
-  passwordResets PasswordResetToken[]
+  passwordResets  PasswordResetToken[]
 }
 
 /// Link de redefinição de senha enviado por e-mail.
@@ -40,12 +43,12 @@ model PasswordResetToken {
 }
 
 model Project {
-  id            String   @id
+  id            String    @id
   userId        String
   name          String
-  segment       String   @default("")
-  status        String   @default("active")
-  createdAt     DateTime @default(now())
+  segment       String    @default("")
+  status        String    @default("active")
+  createdAt     DateTime  @default(now())
   lastProcessed DateTime?
 
   user         User             @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -87,20 +90,20 @@ model ColumnMapping {
 }
 
 model Transaction {
-  id              String  @id
-  projectId       String
-  date            String
-  description     String
-  category        String
-  dreGroup        String?
+  id               String  @id
+  projectId        String
+  date             String
+  description      String
+  category         String
+  dreGroup         String?
   dreOriginalGroup String?
-  subcategory     String
-  account         String
-  costCenter      String
-  unit            String
-  value           Float
-  currency        String
-  flowType        String
+  subcategory      String
+  account          String
+  costCenter       String
+  unit             String
+  value            Float
+  currency         String
+  flowType         String
 
   project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
 
@@ -132,7 +135,7 @@ model DRERule {
 }
 
 model ShareSnapshot {
-  token        String   @id
+  token        String @id
   createdAt    String
   projectName  String
   snapshotJson String
@@ -161,7 +164,6 @@ model LotteryDrawCache {
   updatedAt  DateTime @updatedAt
 
   @@unique([lottery, concurso])
-  @@index([lottery, concurso])
 }
 
 /// Uma tentativa de sincronizar a modalidade com a Caixa ou o espelho.
@@ -203,30 +205,36 @@ model LotteryTermAcceptance {
 
 /// Carteira de bilhetes sincronizada entre dispositivos.
 model LotteryWalletGame {
-  id            String   @id
-  userId        String
-  lottery       String
-  numbers       Json
-  extra         Json?
-  strategy      String
-  strategyLabel String
-  cost          Float
-  score         Int
-  scoreLabel    String
-  analysis      Json?
-  isBet         Boolean  @default(false)
-  notes         String?
-  folder        String?
-  bolaoId       String?
+  id              String    @id
+  userId          String
+  lottery         String
+  numbers         Json
+  extra           Json?
+  strategy        String
+  strategyLabel   String
+  cost            Float
+  score           Int
+  scoreLabel      String
+  analysis        Json?
+  isBet           Boolean   @default(false)
+  notes           String?
+  folder          String?
+  bolaoId         String?
   /// Concurso para o qual o bilhete foi feito. A conferência usa este, nunca
   /// "o último sorteio".
-  concursoAlvo  Int?
-  checkResult   Json?
-  createdAt     DateTime @default(now())
+  concursoAlvo    Int?
+  checkResult     Json?
+  createdAt       DateTime  @default(now())
   /// Hora do servidor em que as dezenas e o concurso-alvo chegaram. O
   /// createdAt vem do navegador e pode ser forjado; a transparência usa este.
-  registradoEm  DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  registradoEm    DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  /// Hora (do navegador) da última edição. Na sincronização incremental vence
+  /// a edição mais recente entre dispositivos, não a última a chegar.
+  clientUpdatedAt DateTime?
+  /// Exclusão lógica: o registro vira "lápide" para que outro dispositivo,
+  /// ainda com o bilhete na memória, não o ressuscite no próximo sync.
+  deletedAt       DateTime?
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 

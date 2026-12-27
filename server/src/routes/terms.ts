@@ -16,12 +16,12 @@ const acceptSchema = z.object({
   version: z.string().min(1).max(20),
 });
 
-/** Atrás do proxy do Railway o IP real vem no X-Forwarded-For. */
+/**
+ * O primeiro item do X-Forwarded-For é escrito pelo próprio cliente e pode ser
+ * forjado. Com `trustProxy: 1` (index.ts) o Fastify pega o IP que o proxy do
+ * Railway viu de fato, que é o que tem valor como prova.
+ */
 function clientIp(request: FastifyRequest): string | null {
-  const encaminhado = request.headers["x-forwarded-for"];
-  if (typeof encaminhado === "string" && encaminhado.length > 0) {
-    return encaminhado.split(",")[0]!.trim().slice(0, 45);
-  }
   return request.ip ? request.ip.slice(0, 45) : null;
 }
 
