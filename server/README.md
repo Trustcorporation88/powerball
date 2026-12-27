@@ -8,7 +8,7 @@ termo e carteira ficam no Postgres (Supabase). Sem `VITE_API_URL`, o site usa
 só o armazenamento local do navegador.
 
 Esta API **não** é o DataFin / Análise Planilha. Não há rotas de DRE, projetos
-ou planilhas.
+ou planilhas (as tabelas antigas continuam no banco só para não perder dados).
 
 ## Variáveis
 
@@ -23,6 +23,21 @@ ou planilhas.
 | `MAIL_FROM`     | Remetente, num domínio verificado na Resend. Padrão `Powerball <nao-responda@powerballbr.com.br>` |
 | `ALERT_WEBHOOK_URL` | Opcional. Webhook do Discord ou do Slack avisado quando os resultados param de chegar |
 | `SYNC_INTERVAL_MINUTES` | Intervalo da sincronização automática. Padrão `60`; `0` desliga |
+| `MIGRATE_DATABASE_URL` | Opcional. Conexão **direta** (porta 5432, sem `pgbouncer=true`) usada só para aplicar as migrations no boot. Sem ela vale o `DATABASE_URL` |
+
+Em produção (`NODE_ENV=production`, o padrão do Dockerfile), `CORS_ORIGIN` vazio
+ou `*` cai para `https://www.powerballbr.com.br,https://powerballbr.com.br`.
+
+## Banco e migrations
+
+O schema muda só por migrations versionadas em `prisma/migrations`. No boot,
+`scripts/migrate.mjs` roda `prisma migrate deploy`; nunca mais `db push`.
+
+- Banco criado antes das migrations (pelo antigo `db push`, sem a tabela
+  `_prisma_migrations`): o script marca `0_init` como aplicada sem executar
+  nada e roda só as seguintes.
+- Nova mudança: edite `schema.prisma`, rode `pnpm prisma migrate dev --name
+  descricao` contra um banco local e revise o SQL gerado antes do commit.
 
 ## Sincronização e alerta
 
@@ -48,6 +63,6 @@ Healthcheck: `GET /health`.
 - `GET /lottery/:modalidade/history?limit=&offset=`, `GET /lottery/:modalidade/latest`, `GET /lottery/:modalidade/:concurso`
 - `GET /lottery/status` — situação das fontes por modalidade
 - `GET /lottery/transparencia/:modalidade` — placar real das estratégias
-- `GET/PUT /lottery/wallet` — carteira (com login)
+- `GET/PUT /lottery/wallet` — carteira (com login). `PUT` com `deleted` = sincronização incremental; sem `deleted` = substituição completa (clientes antigos)
 - `GET /terms/acceptances`, `POST /terms/accept`
 - `GET /health`

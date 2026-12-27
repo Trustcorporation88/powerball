@@ -1,14 +1,5 @@
-import {
-  Bolao,
-  BolaoConferencia,
-  BolaoParticipant,
-  BolaoRateio,
-  GeneratedGame,
-  LotteryDraw,
-  LotteryType,
-} from '@/types/lottery';
+import { Bolao, BolaoParticipant, BolaoRateio, GeneratedGame, LotteryType } from '@/types/lottery';
 import { LOTTERY_CONFIGS } from '@/constants/lotteryConstants';
-import { checkTicketAgainstDraw } from '@/services/lotteryGameManager';
 
 /**
  * Bolões: divisão de custo e de prêmio entre cotistas.
@@ -80,84 +71,65 @@ export function bolaoCost(bolao: Bolao): number {
   return Math.round(bolao.games.reduce((total, game) => total + game.cost, 0) * 100) / 100;
 }
 
+/** Cotas válidas: inteiras e nunca negativas. */
+function cotasValidas(cotas: number): number {
+  return Number.isFinite(cotas) ? Math.max(0, Math.floor(cotas)) : 0;
+}
+
+/**
+ * Divide um valor em centavos proporcionalmente aos pesos pelo método do
+ * maior resto: cada um recebe a parte inteira e os centavos que sobram vão,
+ * um a um, para quem teve a maior fração. A soma fecha exatamente no total.
+ */
+export function dividirCentavos(totalCentavos: number, pesos: number[]): number[] {
+  const somaPesos = pesos.reduce((soma, peso) => soma + peso, 0);
+  if (somaPesos <= 0 || totalCentavos <= 0) return pesos.map(() => 0);
+
+  const partes = pesos.map((peso, idx) => {
+    const exato = (totalCentavos * peso) / somaPesos;
+    return { idx, inteiro: Math.floor(exato), resto: exato - Math.floor(exato) };
+  });
+  let sobra = totalCentavos - partes.reduce((soma, parte) => soma + parte.inteiro, 0);
+  const porResto = [...partes].sort((a, b) => b.resto - a.resto || a.idx - b.idx);
+  for (const parte of porResto) {
+    if (sobra <= 0) break;
+    parte.inteiro += 1;
+    sobra -= 1;
+  }
+  return partes.map((parte) => parte.inteiro);
+}
+
 /**
  * Rateio do custo. O valor da cota sai do custo real dos bilhetes dividido
  * pelo total de cotas vendidas — quem comprou 2 cotas paga o dobro e, na
- * premiação, recebe o dobro.
+ * premiação, recebe o dobro. As contas são feitas em centavos inteiros e a
+ * soma do que cada um deve fecha exatamente no custo total.
  */
 export function calcularRateio(bolao: Bolao): BolaoRateio {
   const custoTotal = bolaoCost(bolao);
-  const totalCotas = bolao.participantes.reduce((soma, p) => soma + Math.max(0, p.cotas), 0);
-  const valorPorCota = totalCotas > 0 ? custoTotal / totalCotas : 0;
+  const custoCentavos = Math.round(custoTotal * 100);
+  const cotas = bolao.participantes.map((p) => cotasValidas(p.cotas));
+  const totalCotas = cotas.reduce((soma, c) => soma + c, 0);
+  const devidos = dividirCentavos(custoCentavos, cotas);
 
-  const participantes = bolao.participantes.map((participante) => ({
+  const participantes = bolao.participantes.map((participante, idx) => ({
     participante,
-    valorDevido: Math.round(participante.cotas * valorPorCota * 100) / 100,
-    percentual: totalCotas > 0 ? Math.round((participante.cotas / totalCotas) * 1000) / 10 : 0,
+    valorDevido: devidos[idx] / 100,
+    percentual: totalCotas > 0 ? Math.round((cotas[idx] / totalCotas) * 1000) / 10 : 0,
   }));
 
-  const arrecadado = participantes
-    .filter((p) => p.participante.pago)
-    .reduce((soma, p) => soma + p.valorDevido, 0);
+  const arrecadadoCentavos = devidos.reduce(
+    (soma, centavos, idx) => soma + (bolao.participantes[idx].pago ? centavos : 0),
+    0,
+  );
 
   return {
     custoTotal,
     totalCotas,
-    valorPorCota: Math.round(valorPorCota * 100) / 100,
-    arrecadado: Math.round(arrecadado * 100) / 100,
-    pendente: Math.round((custoTotal - arrecadado) * 100) / 100,
+    valorPorCota: totalCotas > 0 ? Math.round(custoCentavos / totalCotas) / 100 : 0,
+    arrecadado: arrecadadoCentavos / 100,
+    pendente: (custoCentavos - arrecadadoCentavos) / 100,
     participantes,
-  };
-}
-
-/**
- * Confere todos os bilhetes do bolão contra o sorteio e distribui o prêmio
- * informado proporcionalmente às cotas, descontando a taxa de administração.
- *
- * O prêmio entra como parâmetro porque só a Caixa sabe o rateio final de cada
- * faixa — chutar esse valor seria prometer o que não se pode cumprir.
- */
-export function conferirBolao(
-  bolao: Bolao,
-  draw: LotteryDraw,
-  premioBruto: number,
-): BolaoConferencia {
-  const bilhetesPremiados = bolao.games
-    .map((game) => {
-      const resultado = checkTicketAgainstDraw(game.numbers, draw, game.extra);
-      return {
-        game,
-        hits: resultado.hits,
-        hitNumbers: resultado.hitNumbers,
-        prizeLabel: resultado.prizeLabel,
-        isWinner: resultado.isWinner,
-      };
-    })
-    .filter((item) => item.isWinner)
-    .map(({ isWinner: _isWinner, ...resto }) => resto)
-    .sort((a, b) => b.hits - a.hits);
-
-  const taxa = Math.min(Math.max(bolao.taxaAdministracao, 0), 100);
-  const premioLiquido = Math.round(premioBruto * (1 - taxa / 100) * 100) / 100;
-
-  const totalCotas = bolao.participantes.reduce((soma, p) => soma + Math.max(0, p.cotas), 0);
-
-  const distribuicao = bolao.participantes.map((participante) => ({
-    participante,
-    cotas: participante.cotas,
-    valorReceber:
-      totalCotas > 0
-        ? Math.round((premioLiquido * participante.cotas) / totalCotas * 100) / 100
-        : 0,
-  }));
-
-  return {
-    concurso: draw.concurso,
-    premioBruto,
-    taxaAdministracao: taxa,
-    premioLiquido,
-    bilhetesPremiados,
-    distribuicao,
   };
 }
 

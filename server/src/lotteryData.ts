@@ -30,14 +30,22 @@ export const NOMES: Record<Lottery, string> = {
   maismilionaria: "+Milionária",
 };
 
-/** Universo de dezenas e quantas saem por sorteio. */
-export const UNIVERSO: Record<Lottery, { total: number; sorteadas: number; doisSorteios?: boolean }> = {
-  megasena: { total: 60, sorteadas: 6 },
-  lotofacil: { total: 25, sorteadas: 15 },
-  quina: { total: 80, sorteadas: 5 },
-  duplasena: { total: 50, sorteadas: 6, doisSorteios: true },
-  diadesorte: { total: 31, sorteadas: 7 },
-  maismilionaria: { total: 50, sorteadas: 6 },
+/**
+ * Universo de dezenas, quantas saem por sorteio e quantas cabem num bilhete
+ * (mínimo e máximo do volante, os mesmos de src/constants/lotteryConstants.ts
+ * no frontend). A carteira recusa bilhete fora disso: senão um bilhete com as
+ * 60 dezenas entraria no placar público com "6 acertos".
+ */
+export const UNIVERSO: Record<
+  Lottery,
+  { total: number; sorteadas: number; minAposta: number; maxAposta: number; doisSorteios?: boolean }
+> = {
+  megasena: { total: 60, sorteadas: 6, minAposta: 6, maxAposta: 20 },
+  lotofacil: { total: 25, sorteadas: 15, minAposta: 15, maxAposta: 20 },
+  quina: { total: 80, sorteadas: 5, minAposta: 5, maxAposta: 15 },
+  duplasena: { total: 50, sorteadas: 6, minAposta: 6, maxAposta: 15, doisSorteios: true },
+  diadesorte: { total: 31, sorteadas: 7, minAposta: 7, maxAposta: 15 },
+  maismilionaria: { total: 50, sorteadas: 6, minAposta: 6, maxAposta: 12 },
 };
 
 const CAIXA_BASE = "https://servicebus2.caixa.gov.br/portaldeloterias/api";
@@ -48,6 +56,17 @@ const REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 
 /** Teto de concursos buscados um a um numa sincronização. */
 const MAX_GAP_FETCHES = 50;
+
+/**
+ * Teto de concursos antigos faltantes (buracos no meio do histórico) buscados
+ * por ciclo. Cada um custa até duas requisições externas; o resto fica para o
+ * ciclo seguinte.
+ */
+const MAX_LACUNAS_POR_CICLO = 20;
+
+/** Lacuna que nenhuma fonte devolveu espera este tempo antes de nova tentativa. */
+const LACUNA_ESPERA_MS = 6 * 60 * 60 * 1000;
+const lacunasFalhas = new Map<string, number>();
 
 /** Sem resposta de nenhuma fonte por este tempo, a modalidade entra em alerta. */
 export const SEM_RESPOSTA_ALERTA_MS = 24 * 60 * 60 * 1000;
@@ -63,11 +82,11 @@ export function isLottery(value: string): value is Lottery {
 
 async function fetchJson(url: string, timeoutMs: number): Promise<any | null> {
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), timeoutMs);
-
+    // O sinal vale até o fim da leitura do corpo. Antes o timer era limpo
+    // logo após os cabeçalhos e um corpo que nunca terminava de chegar
+    // prendia a sincronização (e o agendador) para sempre.
     const response = await fetch(url, {
-      signal: controller.signal,
+      signal: AbortSignal.timeout(timeoutMs),
       headers: {
         Accept: "application/json",
         // A Caixa recusa clientes sem user-agent de navegador.
@@ -76,7 +95,6 @@ async function fetchJson(url: string, timeoutMs: number): Promise<any | null> {
       },
     });
 
-    clearTimeout(timeout);
     if (!response.ok) return null;
     return semBytesNulos(await response.json());
   } catch {
@@ -89,13 +107,15 @@ async function fetchJson(url: string, timeoutMs: number): Promise<any | null> {
  * em colunas de texto e JSON ("invalid byte sequence for encoding UTF8: 0x00").
  * Um único campo assim travava a gravação do concurso inteiro.
  */
+const BYTE_NULO = String.fromCharCode(0);
+
 export function semBytesNulos<T>(valor: T): T {
-  if (typeof valor === "string") return valor.replace(/\u0000/g, "") as T;
+  if (typeof valor === "string") return valor.replaceAll(BYTE_NULO, "") as T;
   if (Array.isArray(valor)) return valor.map(semBytesNulos) as T;
   if (valor && typeof valor === "object") {
     return Object.fromEntries(
       Object.entries(valor as Record<string, unknown>).map(([chave, item]) => [
-        chave.replace(/\u0000/g, ""),
+        chave.replaceAll(BYTE_NULO, ""),
         semBytesNulos(item),
       ]),
     ) as T;
@@ -400,6 +420,7 @@ async function sincronizar(lottery: Lottery, log: FastifyBaseLogger): Promise<Sy
   }
 
   await persistDraws(pendentes);
+  await preencherLacunas(lottery, log);
   await repararMesesDaSorte(lottery, log);
 
   return {
@@ -409,6 +430,66 @@ async function sincronizar(lottery: Lottery, log: FastifyBaseLogger): Promise<Sy
     latestConcurso: draw.concurso,
     newDraws: pendentes.filter((item) => item.concurso > conhecido).length,
   };
+}
+
+/**
+ * Concursos que faltam no meio do histórico.
+ *
+ * A busca acima só olha para frente: um concurso que falhou naquela hora, ou
+ * que ficou fora da janela de MAX_GAP_FETCHES depois de uma parada longa,
+ * nunca mais era buscado. Aqui os buracos entre o menor e o maior concurso
+ * gravados são rebuscados aos poucos, do mais recente para o mais antigo.
+ */
+async function preencherLacunas(lottery: Lottery, log: FastifyBaseLogger): Promise<void> {
+  const faltando = await prisma.$queryRaw<{ concurso: number }[]>`
+    WITH limites AS (
+      SELECT MIN(concurso) AS menor, MAX(concurso) AS maior
+      FROM "LotteryDrawCache"
+      WHERE lottery = ${lottery}
+    )
+    SELECT s.concurso::int AS concurso
+    FROM limites, generate_series(limites.menor, limites.maior) AS s(concurso)
+    WHERE NOT EXISTS (
+      SELECT 1 FROM "LotteryDrawCache" c
+      WHERE c.lottery = ${lottery} AND c.concurso = s.concurso
+    )
+    ORDER BY s.concurso DESC
+    LIMIT ${MAX_LACUNAS_POR_CICLO * 5}
+  `;
+
+  // Um concurso que as fontes não têm não pode travar todo ciclo com 20
+  // timeouts: depois de falhar, ele espera LACUNA_ESPERA_MS.
+  const agora = Date.now();
+  const tentar = faltando
+    .map((linha) => Number(linha.concurso))
+    .filter((concurso) => agora - (lacunasFalhas.get(`${lottery}:${concurso}`) ?? 0) > LACUNA_ESPERA_MS)
+    .slice(0, MAX_LACUNAS_POR_CICLO);
+  if (tentar.length === 0) return;
+
+  const recuperados: NormalizedDraw[] = [];
+  for (const concurso of tentar) {
+    const draw = await fetchConcurso(lottery, concurso);
+    if (draw && draw.concurso === concurso) {
+      recuperados.push(draw);
+      lacunasFalhas.delete(`${lottery}:${concurso}`);
+    } else {
+      lacunasFalhas.set(`${lottery}:${concurso}`, agora);
+    }
+  }
+  if (recuperados.length > 0) await persistDraws(recuperados);
+  log.info(
+    `[loterias] ${lottery}: ${recuperados.length}/${tentar.length} concursos faltantes recuperados`,
+  );
+}
+
+/** Maior concurso gravado da modalidade, ou 0 se não houver nenhum. */
+export async function maiorConcursoConhecido(lottery: Lottery): Promise<number> {
+  const registro = await prisma.lotteryDrawCache.findFirst({
+    where: { lottery },
+    orderBy: { concurso: "desc" },
+    select: { concurso: true },
+  });
+  return registro?.concurso ?? 0;
 }
 
 /**

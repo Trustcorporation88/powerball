@@ -297,6 +297,48 @@ export function buildExtraSelection(
 }
 
 // Gerador multiestratégia com restrições e filtros
+/**
+ * Confere se dá para montar o bilhete com as fixas e exclusões escolhidas.
+ * Todos os sorteios internos do gerador puxam dezenas de `allPool` até o
+ * bilhete fechar: sem dezenas livres suficientes o laço nunca terminaria e
+ * travaria a aba.
+ */
+export function validarFiltrosDoGerador(lottery: LotteryType, filters: GenerationFilters): void {
+  const config = LOTTERY_CONFIGS[lottery];
+  const { numbersCount, fixedNumbers, excludedNumbers } = filters;
+
+  if (
+    !Number.isInteger(numbersCount) ||
+    numbersCount < config.minSelection ||
+    numbersCount > config.maxSelection
+  ) {
+    throw new Error(
+      `A ${config.name} aceita de ${config.minSelection} a ${config.maxSelection} dezenas por bilhete.`,
+    );
+  }
+
+  const valida = (n: number) => Number.isInteger(n) && n >= 1 && n <= config.totalNumbers;
+  if (!fixedNumbers.every(valida) || !excludedNumbers.every(valida)) {
+    throw new Error(`As dezenas da ${config.name} vão de 1 a ${config.totalNumbers}.`);
+  }
+
+  const fixas = new Set(fixedNumbers);
+  if (fixedNumbers.some((n) => excludedNumbers.includes(n))) {
+    throw new Error('Uma dezena não pode estar fixa e excluída ao mesmo tempo.');
+  }
+  if (fixas.size > numbersCount) {
+    throw new Error(`Você fixou ${fixas.size} dezenas, mas o bilhete tem ${numbersCount}.`);
+  }
+
+  const disponiveis = config.totalNumbers - new Set(excludedNumbers).size;
+  if (disponiveis < numbersCount) {
+    throw new Error(
+      `Sobraram só ${disponiveis} dezenas livres para um bilhete de ${numbersCount}. ` +
+        `Exclua no máximo ${config.totalNumbers - numbersCount} dezenas.`,
+    );
+  }
+}
+
 export function generateLotteryGames(
   lottery: LotteryType,
   filters: GenerationFilters,
@@ -315,6 +357,8 @@ export function generateLotteryGames(
     maxSum,
     maxConsecutive,
   } = filters;
+
+  validarFiltrosDoGerador(lottery, filters);
 
   const games: GeneratedGame[] = [];
   const allPool: number[] = [];
@@ -372,8 +416,9 @@ export function generateLotteryGames(
             stats.paresFrequentes[
               Math.floor(Math.random() * Math.min(10, stats.paresFrequentes.length))
             ];
-          if (!excludedNumbers.includes(randomTopPair.pair[0])) chosen.add(randomTopPair.pair[0]);
-          if (!excludedNumbers.includes(randomTopPair.pair[1])) chosen.add(randomTopPair.pair[1]);
+          for (const dezena of randomTopPair.pair) {
+            if (chosen.size < numbersCount && !excludedNumbers.includes(dezena)) chosen.add(dezena);
+          }
         }
         while (chosen.size < numbersCount) {
           const pick = allPool[Math.floor(Math.random() * allPool.length)];
@@ -473,9 +518,12 @@ export function generateLotteryGames(
           if (soma >= sumRange[0] && soma <= sumRange[1]) break;
 
           const precisaSubir = soma < sumRange[0];
+          // As fixas do usuário nunca saem do bilhete.
+          const trocaveis = atual.filter((n) => !fixedNumbers.includes(n));
+          if (trocaveis.length === 0) break;
           const alvo = precisaSubir
-            ? Math.min(...atual)
-            : Math.max(...atual);
+            ? Math.min(...trocaveis)
+            : Math.max(...trocaveis);
           const substitutos = allPool.filter(
             (n) => !chosen.has(n) && n % 2 === alvo % 2 && (precisaSubir ? n > alvo : n < alvo),
           );

@@ -36,7 +36,7 @@ export const ResponsibleGamingCard: React.FC<ResponsibleGamingCardProps> = ({
   const [settings, setSettings] = useState(() => getResponsibleSettings());
   const [rascunhoLimite, setRascunhoLimite] = useState(() => String(getResponsibleSettings().limiteMensal));
 
-  const resumo = useMemo(() => calcularGastoMensal(savedGames), [savedGames, settings]);
+  const resumo = useMemo(() => calcularGastoMensal(savedGames, new Date(), settings), [savedGames, settings]);
 
   const custoAnual = custoAnualProjetado(lottery, config.basePrice);
 

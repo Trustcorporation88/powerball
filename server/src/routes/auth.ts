@@ -1,21 +1,55 @@
 import { createHash, randomBytes } from "node:crypto";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { prisma } from "../prisma.js";
-import { authGuard, hashPassword, verifyPassword, type JwtUser } from "../auth.js";
+import {
+  authGuard,
+  compararComHashFicticio,
+  hashPassword,
+  payloadDoUsuario,
+  verifyPassword,
+} from "../auth.js";
 import { env, parseCorsOrigin } from "../env.js";
 import { emailConfigurado, enviarEmail } from "../mail.js";
 
 const RESET_VALIDADE_MS = 60 * 60 * 1000;
 const RESET_MAX_POR_HORA = 3;
 
+/**
+ * Limites das rotas sensíveis. Sem eles dava para testar senhas em massa,
+ * criar contas em série ou usar o "esqueci a senha" para disparar e-mails
+ * para qualquer endereço.
+ *
+ * Login e "esqueci a senha" têm dois tetos: um estrito por IP + e-mail (quem
+ * tenta adivinhar a senha de uma conta) e um folgado só por IP (quem varre
+ * muitas contas). Só por IP, 5/min bloquearia gente honesta atrás do mesmo
+ * CGNAT de operadora móvel, que divide um IP entre muitos clientes.
+ */
+const LIMITE_POR_IP_LOGIN = { rateLimit: { max: 30, timeWindow: "1 minute" } };
+const LIMITE_POR_IP_ESQUECI = { rateLimit: { max: 30, timeWindow: "1 minute" } };
+const LIMITE_POR_EMAIL = { max: 5, timeWindow: "1 minute" };
+const LIMITE_CADASTRO = { rateLimit: { max: 5, timeWindow: "10 minutes" } };
+const LIMITE_RESET = { rateLimit: { max: 10, timeWindow: "10 minutes" } };
+
+const emailSchema = z.string().trim().toLowerCase().email("E-mail inválido").max(254, "E-mail inválido");
+const nomeSchema = z
+  .string()
+  .trim()
+  .min(1, "Nome é obrigatório")
+  .max(100, "Nome deve ter no máximo 100 caracteres");
+/** bcrypt ignora o que passa de 72 bytes; o teto evita também corpo gigante. */
+const senhaNovaSchema = z
+  .string()
+  .min(6, "Senha deve ter no mínimo 6 caracteres")
+  .max(72, "Senha deve ter no máximo 72 caracteres");
+
 const forgotSchema = z.object({
-  email: z.string().trim().toLowerCase().email("E-mail inválido"),
+  email: emailSchema,
 });
 
 const resetSchema = z.object({
-  token: z.string().min(20, "Link inválido"),
-  password: z.string().min(6, "Senha deve ter no mínimo 6 caracteres"),
+  token: z.string().min(20, "Link inválido").max(200, "Link inválido"),
+  password: senhaNovaSchema,
 });
 
 function hashDoToken(token: string): string {
@@ -40,63 +74,114 @@ function escaparHtml(texto: string): string {
 }
 
 const registerSchema = z.object({
-  name: z.string().min(1, "Nome é obrigatório"),
-  email: z.string().trim().toLowerCase().email("E-mail inválido"),
-  password: z.string().min(6, "Senha deve ter no mínimo 6 caracteres"),
+  name: nomeSchema,
+  email: emailSchema,
+  password: senhaNovaSchema,
 });
 
 const loginSchema = z.object({
-  email: z.string().trim().toLowerCase().email("E-mail inválido"),
-  password: z.string().min(1, "Senha é obrigatória"),
+  email: emailSchema,
+  password: z.string().min(1, "Senha é obrigatória").max(200, "E-mail ou senha inválidos"),
 });
 
 const profileSchema = z.object({
-  name: z.string().min(1),
-  email: z.string().email(),
+  name: nomeSchema,
+  email: emailSchema,
+  /** Obrigatória só quando o e-mail muda (ver PUT /auth/profile). */
+  currentPassword: z.string().max(200).optional(),
 });
+
+/** Violação de unique do Prisma (e-mail já usado por outra conta). */
+function eEmailDuplicado(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { code?: unknown }).code === "P2002"
+  );
+}
 
 function publicUser(user: { id: string; name: string; email: string; role: string }) {
   return { id: user.id, name: user.name, email: user.email, role: user.role };
 }
 
+/** E-mail do corpo, normalizado como no schema, para compor a chave do limite. */
+function emailDoCorpo(request: FastifyRequest): string {
+  const bruto = (request.body as { email?: unknown } | null)?.email;
+  return typeof bruto === "string" ? bruto.trim().toLowerCase().slice(0, 254) : "";
+}
+
 export async function authRoutes(app: FastifyInstance): Promise<void> {
-  app.post("/auth/register", async (request, reply) => {
+  /**
+   * O plugin aplica um único limite por requisição (o da rota, por IP); o de
+   * IP + e-mail roda à parte num preHandler, quando o corpo já foi lido.
+   * Cada rota tem o seu, para login e "esqueci" não somarem tentativas.
+   */
+  const limitePorEmail = (rota: string) => {
+    const limitar = app.createRateLimit({
+      ...LIMITE_POR_EMAIL,
+      keyGenerator: (request) => `${rota}|${request.ip}|${emailDoCorpo(request)}`,
+    });
+    return async (request: FastifyRequest, reply: FastifyReply) => {
+      const resultado = await limitar(request);
+      if (!resultado.isAllowed && resultado.isExceeded) {
+        await reply
+          .code(429)
+          .header("retry-after", String(resultado.ttlInSeconds))
+          .send({
+            message: `Muitas tentativas. Tente de novo em ${Math.max(1, resultado.ttlInSeconds)} segundos.`,
+          });
+      }
+    };
+  };
+
+  app.post("/auth/register", { config: LIMITE_CADASTRO }, async (request, reply) => {
     const parsed = registerSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({ message: parsed.error.issues[0]?.message ?? "Dados inválidos" });
     }
 
+    // O schema já normaliza o e-mail (trim + minúsculas).
     const { name, email, password } = parsed.data;
-    const normalizedEmail = email.toLowerCase();
 
-    const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+    const existing = await prisma.user.findUnique({ where: { email } });
     if (existing) {
       return reply.code(409).send({ message: "E-mail já cadastrado" });
     }
 
-    const user = await prisma.user.create({
-      data: {
-        email: normalizedEmail,
-        name,
-        passwordHash: await hashPassword(password),
-        role: "user",
-      },
-    });
+    let user;
+    try {
+      user = await prisma.user.create({
+        data: {
+          email,
+          name,
+          passwordHash: await hashPassword(password),
+          role: "user",
+        },
+      });
+    } catch (error) {
+      // Dois cadastros simultâneos com o mesmo e-mail: o segundo cai aqui.
+      if (eEmailDuplicado(error)) return reply.code(409).send({ message: "E-mail já cadastrado" });
+      throw error;
+    }
 
-    const payload: JwtUser = { id: user.id, email: user.email, role: user.role };
-    const token = app.jwt.sign(payload);
+    const token = app.jwt.sign(payloadDoUsuario(user));
     return reply.code(201).send({ token, user: publicUser(user) });
   });
 
-  app.post("/auth/login", async (request, reply) => {
+  app.post(
+    "/auth/login",
+    { config: LIMITE_POR_IP_LOGIN, preHandler: limitePorEmail("login") },
+    async (request, reply) => {
     const parsed = loginSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({ message: parsed.error.issues[0]?.message ?? "Dados inválidos" });
     }
 
-    const normalizedEmail = parsed.data.email.toLowerCase();
-    const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+    const user = await prisma.user.findUnique({ where: { email: parsed.data.email } });
     if (!user) {
+      // Gasta o mesmo tempo de um bcrypt de verdade para não revelar pelo
+      // tempo de resposta que o e-mail não tem conta.
+      await compararComHashFicticio(parsed.data.password);
       return reply.code(401).send({ message: "E-mail ou senha inválidos" });
     }
 
@@ -105,12 +190,14 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(401).send({ message: "E-mail ou senha inválidos" });
     }
 
-    const payload: JwtUser = { id: user.id, email: user.email, role: user.role };
-    const token = app.jwt.sign(payload);
+    const token = app.jwt.sign(payloadDoUsuario(user));
     return reply.send({ token, user: publicUser(user) });
   });
 
-  app.post("/auth/forgot-password", async (request, reply) => {
+  app.post(
+    "/auth/forgot-password",
+    { config: LIMITE_POR_IP_ESQUECI, preHandler: limitePorEmail("esqueci") },
+    async (request, reply) => {
     if (!emailConfigurado()) {
       return reply.code(503).send({
         message: "A recuperação por e-mail ainda não foi configurada neste site.",
@@ -170,32 +257,51 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     return reply.send(resposta);
   });
 
-  app.post("/auth/reset-password", async (request, reply) => {
+  app.post("/auth/reset-password", { config: LIMITE_RESET }, async (request, reply) => {
     const parsed = resetSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({ message: parsed.error.issues[0]?.message ?? "Dados inválidos" });
     }
 
-    const registro = await prisma.passwordResetToken.findUnique({
-      where: { tokenHash: hashDoToken(parsed.data.token) },
-    });
-
-    if (!registro || registro.usedAt || registro.expiresAt.getTime() < Date.now()) {
-      return reply.code(400).send({ message: "Este link expirou ou já foi usado. Peça um novo." });
-    }
-
+    const tokenHash = hashDoToken(parsed.data.token);
+    // O hash da senha sai antes da transação: bcrypt leva ~100 ms e não deve
+    // segurar conexão do pool aberta.
+    const passwordHash = await hashPassword(parsed.data.password);
     const agora = new Date();
-    await prisma.$transaction([
-      prisma.user.update({
+
+    // Consumir o token é a primeira escrita e é condicional: de duas
+    // requisições simultâneas com o mesmo link, só uma consegue marcar
+    // `usedAt` (count === 1); a outra desiste sem trocar a senha.
+    const trocou = await prisma.$transaction(async (tx) => {
+      const consumido = await tx.passwordResetToken.updateMany({
+        where: { tokenHash, usedAt: null, expiresAt: { gt: agora } },
+        data: { usedAt: agora },
+      });
+      if (consumido.count !== 1) return false;
+
+      const registro = await tx.passwordResetToken.findUnique({
+        where: { tokenHash },
+        select: { userId: true },
+      });
+      if (!registro) return false;
+
+      await tx.user.update({
         where: { id: registro.userId },
-        data: { passwordHash: await hashPassword(parsed.data.password) },
-      }),
-      // Invalida este e qualquer outro link pendente da mesma conta.
-      prisma.passwordResetToken.updateMany({
+        // Incrementar a versão derruba as sessões abertas: se a senha foi
+        // trocada por suspeita de invasão, o token do invasor para de valer.
+        data: { passwordHash, tokenVersion: { increment: 1 } },
+      });
+      // Invalida qualquer outro link pendente da mesma conta.
+      await tx.passwordResetToken.updateMany({
         where: { userId: registro.userId, usedAt: null },
         data: { usedAt: agora },
-      }),
-    ]);
+      });
+      return true;
+    });
+
+    if (!trocou) {
+      return reply.code(400).send({ message: "Este link expirou ou já foi usado. Peça um novo." });
+    }
 
     return reply.send({ message: "Senha alterada. Entre com a nova senha." });
   });
@@ -214,20 +320,46 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(400).send({ message: parsed.error.issues[0]?.message ?? "Dados inválidos" });
     }
 
-    const normalizedEmail = parsed.data.email.toLowerCase();
+    const { name, email, currentPassword } = parsed.data;
 
-    if (normalizedEmail !== request.user.email) {
-      const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
-      if (existing && existing.id !== request.user.id) {
+    const atual = await prisma.user.findUnique({ where: { id: request.user.id } });
+    if (!atual) {
+      return reply.code(404).send({ message: "Usuário não encontrado" });
+    }
+
+    const mudouEmail = email !== atual.email;
+
+    // Trocar o e-mail é trocar o "login" e o destino do link de nova senha:
+    // com um token roubado daria para tomar a conta. Por isso exige a senha.
+    if (mudouEmail) {
+      if (!currentPassword) {
+        return reply.code(400).send({ message: "Informe sua senha atual para trocar o e-mail" });
+      }
+      if (!(await verifyPassword(currentPassword, atual.passwordHash))) {
+        return reply.code(401).send({ message: "Senha atual incorreta" });
+      }
+      const existing = await prisma.user.findUnique({ where: { email } });
+      if (existing && existing.id !== atual.id) {
         return reply.code(409).send({ message: "E-mail já cadastrado" });
       }
     }
 
-    const user = await prisma.user.update({
-      where: { id: request.user.id },
-      data: { name: parsed.data.name, email: normalizedEmail },
-    });
+    let user;
+    try {
+      user = await prisma.user.update({
+        where: { id: atual.id },
+        data: mudouEmail
+          ? // Novo e-mail invalida as sessões abertas; esta recebe token novo.
+            { name, email, tokenVersion: { increment: 1 } }
+          : { name },
+      });
+    } catch (error) {
+      if (eEmailDuplicado(error)) return reply.code(409).send({ message: "E-mail já cadastrado" });
+      throw error;
+    }
 
-    return reply.send({ user: publicUser(user) });
+    // Sempre devolve um token válido; o cliente deve trocar o que tem guardado.
+    const token = app.jwt.sign(payloadDoUsuario(user));
+    return reply.send({ user: publicUser(user), token });
   });
 }

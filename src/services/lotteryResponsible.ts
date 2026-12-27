@@ -57,8 +57,8 @@ function mesReferencia(data: Date): string {
 export function calcularGastoMensal(
   games: UserSavedGame[],
   referencia: Date = new Date(),
+  settings: ResponsibleGamingSettings = getResponsibleSettings(),
 ): SpendingSummary {
-  const settings = getResponsibleSettings();
   const mes = mesReferencia(referencia);
 
   const doMes = games.filter((game) => {

@@ -8,6 +8,13 @@ export interface AuthenticatedUser {
   role: string;
 }
 
+/** Dados editáveis do perfil. A senha atual é exigida pelo servidor ao trocar o e-mail. */
+export interface ProfileUpdate {
+  name: string;
+  email: string;
+  currentPassword?: string;
+}
+
 export interface AuthResult {
   success: boolean;
   message?: string;
@@ -166,13 +173,25 @@ async function remoteAuthenticate(email: string, password: string): Promise<Auth
 }
 
 async function remoteUpdateProfile(
-  updates: Pick<AuthenticatedUser, "name" | "email">,
+  updates: ProfileUpdate,
+  emailAtual: string,
 ): Promise<AuthResult> {
+  const trocouEmail = normalizarEmail(updates.email) !== normalizarEmail(emailAtual);
+  if (trocouEmail && !updates.currentPassword) {
+    return { success: false, message: "Informe a sua senha atual para trocar o e-mail." };
+  }
+
   try {
-    const data = await apiFetch<{ user: AuthenticatedUser }>("/auth/profile", {
+    const data = await apiFetch<{ user: AuthenticatedUser; token?: string }>("/auth/profile", {
       method: "PUT",
-      body: updates,
+      body: {
+        name: updates.name,
+        email: updates.email,
+        ...(trocouEmail ? { currentPassword: updates.currentPassword } : {}),
+      },
     });
+    // Trocar o e-mail invalida o token antigo: o servidor devolve um novo.
+    if (data.token) setToken(data.token);
     return { success: true, user: data.user };
   } catch (error) {
     return { success: false, message: errorMessage(error, "Não foi possível salvar o perfil") };
@@ -227,9 +246,8 @@ export async function authenticateUser(email: string, password: string): Promise
   return isRemote() ? remoteAuthenticate(email, password) : localAuthenticate(email, password);
 }
 
-export async function updateUserProfile(
-  email: string,
-  updates: Pick<AuthenticatedUser, "name" | "email">,
-): Promise<AuthResult> {
-  return isRemote() ? remoteUpdateProfile(updates) : localUpdateProfile(email, updates);
+export async function updateUserProfile(email: string, updates: ProfileUpdate): Promise<AuthResult> {
+  return isRemote()
+    ? remoteUpdateProfile(updates, email)
+    : localUpdateProfile(email, { name: updates.name, email: updates.email });
 }

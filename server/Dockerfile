@@ -22,9 +22,12 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN pnpm build
 
+# Script que aplica as migrations versionadas no boot.
+COPY scripts ./scripts
+
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 EXPOSE 8080
 
-# Sincroniza o schema com o banco e sobe o servidor.
+# Aplica as migrations pendentes (prisma migrate deploy) e sobe o servidor.
 CMD ["pnpm", "start"]

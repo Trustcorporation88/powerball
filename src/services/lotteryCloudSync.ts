@@ -1,6 +1,12 @@
 import { UserSavedGame } from '@/types/lottery';
-import { API_URL, getToken, isRemote } from '@/services/apiClient';
-import { getSavedGames, replaceSavedGames } from '@/services/lotteryGameManager';
+import { API_URL, getToken, isRemote, sessaoExpirada } from '@/services/apiClient';
+import {
+  getDeletedGames,
+  getSavedGames,
+  replaceDeletedGames,
+  replaceSavedGames,
+  type DeletedGame,
+} from '@/services/lotteryGameManager';
 
 /**
  * Sincronização da carteira com a nuvem.
@@ -9,6 +15,12 @@ import { getSavedGames, replaceSavedGames } from '@/services/lotteryGameManager'
  * segue usando o site inteiro sem conta. Com login e `VITE_API_URL`
  * configurado, a carteira passa a acompanhar o usuário entre celular e
  * computador.
+ *
+ * Contrato com o servidor:
+ * - GET  /lottery/wallet → `{ games, deleted? }`, cada bilhete com `updatedAt`;
+ * - PUT  /lottery/wallet ← `{ games, deleted }`. Mandar `deleted` (mesmo vazio)
+ *   liga o modo incremental: ids ausentes não são apagados, só os listados.
+ * Servidor antigo, que não devolve `deleted`, continua funcionando.
  */
 
 export type SyncStatus = 'desativado' | 'sem-login' | 'sincronizado' | 'erro';
@@ -17,6 +29,11 @@ export interface SyncResult {
   status: SyncStatus;
   games?: UserSavedGame[];
   mensagem?: string;
+}
+
+interface CarteiraRemota {
+  games?: UserSavedGame[];
+  deleted?: DeletedGame[];
 }
 
 export function isCloudSyncAvailable(): boolean {
@@ -33,6 +50,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
 
+  if (response.status === 401) {
+    sessaoExpirada();
+    throw new Error('Sua sessão expirou. Entre de novo para sincronizar a carteira.');
+  }
+
   if (!response.ok) {
     const corpo = await response.json().catch(() => ({}));
     throw new Error((corpo as { message?: string }).message ?? `Falha na sincronização (${response.status})`);
@@ -41,28 +63,56 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+function momento(iso: string | undefined): number {
+  const valor = iso ? new Date(iso).getTime() : NaN;
+  return Number.isFinite(valor) ? valor : 0;
+}
+
+/** Hora da última alteração do bilhete; bilhetes antigos sem `updatedAt` usam a criação. */
+function versao(game: UserSavedGame): number {
+  return momento(game.updatedAt) || momento(game.createdAt);
+}
+
+/** Une exclusões locais e remotas, ficando com a mais recente de cada id. */
+function unirExclusoes(...listas: DeletedGame[][]): DeletedGame[] {
+  const porId = new Map<string, DeletedGame>();
+  for (const lista of listas) {
+    for (const item of lista) {
+      if (!item?.id) continue;
+      const existente = porId.get(item.id);
+      if (!existente || momento(item.deletedAt) > momento(existente.deletedAt)) porId.set(item.id, item);
+    }
+  }
+  return Array.from(porId.values());
+}
+
 /**
  * Une carteira local e remota e devolve a versão consolidada.
  *
- * Em conflito de mesmo id vence o registro mais recente, medido por
- * `createdAt` e pela presença de conferência — assim marcar um bilhete como
- * apostado no celular não é desfeito por uma aba antiga aberta no desktop.
+ * Por id vence o bilhete alterado por último (`updatedAt`, ou `createdAt` em
+ * bilhetes antigos). Uma exclusão, local ou remota, remove o bilhete se for
+ * igual ou posterior à última alteração dele — assim excluir no celular não é
+ * desfeito por uma aba antiga aberta no desktop, e editar depois de excluir em
+ * outro aparelho traz o bilhete de volta.
  */
-function merge(local: UserSavedGame[], remoto: UserSavedGame[]): UserSavedGame[] {
+export function mergeWallets(
+  local: UserSavedGame[],
+  remoto: UserSavedGame[],
+  exclusoes: DeletedGame[],
+): UserSavedGame[] {
   const porId = new Map<string, UserSavedGame>();
 
   for (const game of [...remoto, ...local]) {
+    if (!game?.id) continue;
     const existente = porId.get(game.id);
-    if (!existente) {
-      porId.set(game.id, game);
-      continue;
-    }
+    // Empate: fica o local (vem por último), que é o que o usuário está vendo.
+    if (!existente || versao(game) >= versao(existente)) porId.set(game.id, game);
+  }
 
-    const maisRico =
-      (game.checkResult ? 1 : 0) + (game.isBet ? 1 : 0) >=
-      (existente.checkResult ? 1 : 0) + (existente.isBet ? 1 : 0);
-
-    porId.set(game.id, maisRico ? { ...existente, ...game } : existente);
+  const excluidoEm = new Map(exclusoes.map((item) => [item.id, momento(item.deletedAt)]));
+  for (const [id, game] of porId) {
+    const exclusao = excluidoEm.get(id);
+    if (exclusao !== undefined && exclusao >= versao(game)) porId.delete(id);
   }
 
   return Array.from(porId.values()).sort(
@@ -76,17 +126,26 @@ export async function syncWallet(): Promise<SyncResult> {
   if (!getToken()) return { status: 'sem-login' };
 
   try {
-    const remoto = await request<{ games: UserSavedGame[] }>('/lottery/wallet');
-    const consolidado = merge(getSavedGames(), remoto.games ?? []);
+    const remoto = await request<CarteiraRemota>('/lottery/wallet');
+    const jogosRemotos = Array.isArray(remoto.games) ? remoto.games : [];
+    const exclusoesRemotas = Array.isArray(remoto.deleted) ? remoto.deleted : [];
+
+    const exclusoes = unirExclusoes(getDeletedGames(), exclusoesRemotas);
+    const consolidado = mergeWallets(getSavedGames(), jogosRemotos, exclusoes);
 
     await request('/lottery/wallet', {
       method: 'PUT',
-      body: JSON.stringify({ games: consolidado }),
+      body: JSON.stringify({ games: consolidado, deleted: exclusoes }),
     });
 
-    replaceSavedGames(consolidado);
+    // Bilhetes gerados ou excluídos durante as chamadas de rede não podem se
+    // perder: relê o local e refaz a fusão antes de gravar.
+    const exclusoesFinais = unirExclusoes(getDeletedGames(), exclusoes);
+    const final = mergeWallets(getSavedGames(), consolidado, exclusoesFinais);
+    replaceDeletedGames(exclusoesFinais);
+    replaceSavedGames(final);
 
-    return { status: 'sincronizado', games: consolidado };
+    return { status: 'sincronizado', games: final };
   } catch (error) {
     return {
       status: 'erro',
@@ -102,7 +161,7 @@ export async function pushWallet(games: UserSavedGame[]): Promise<boolean> {
   try {
     await request('/lottery/wallet', {
       method: 'PUT',
-      body: JSON.stringify({ games }),
+      body: JSON.stringify({ games, deleted: getDeletedGames() }),
     });
     return true;
   } catch {

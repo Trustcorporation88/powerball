@@ -25,8 +25,11 @@ const STORAGE_KEY_PREFIX = 'caixa_lottery_draws_v2_';
 /** Quantos concursos recentes guardamos no localStorage (o resto vem do bundle). */
 const LIVE_CACHE_SIZE = 250;
 
-/** Teto de requisições para preencher buracos entre o bundle e o concurso atual. */
-const MAX_GAP_FETCHES = 25;
+/** Teto de concursos faltantes buscados por carregamento (o resto fica para o próximo). */
+const MAX_GAP_FETCHES = 120;
+
+/** Quantos concursos faltantes são buscados ao mesmo tempo. */
+const GAP_FETCH_CONCURRENCY = 5;
 
 const CAIXA_BASE = 'https://servicebus2.caixa.gov.br/portaldeloterias/api';
 const MIRROR_BASE = 'https://loteriascaixa-api.herokuapp.com/api';
@@ -52,8 +55,29 @@ function toNumbers(list: unknown): number[] {
     .sort((a, b) => a - b);
 }
 
+const CARACTERE_NULO = String.fromCharCode(0);
+
+/**
+ * A Caixa às vezes preenche campos vazios com U+0000 (ex.: o Mês da Sorte na
+ * Dupla Sena). O servidor já limpa isso; aqui limpamos o que vem direto da
+ * Caixa ou do espelho, sem regex de caractere de controle.
+ */
+function semCaracteresNulos<T>(valor: T): T {
+  if (typeof valor === 'string') return valor.split(CARACTERE_NULO).join('') as T;
+  if (Array.isArray(valor)) return valor.map((item) => semCaracteresNulos(item)) as T;
+  if (valor && typeof valor === 'object') {
+    const limpo: Record<string, unknown> = {};
+    for (const [chave, item] of Object.entries(valor as Record<string, unknown>)) {
+      limpo[chave] = semCaracteresNulos(item);
+    }
+    return limpo as T;
+  }
+  return valor;
+}
+
 /** Converte o payload da Caixa/espelho (que compartilham o mesmo formato) em `LotteryDraw`. */
-export function normalizeDraw(lottery: LotteryType, raw: Record<string, any>): LotteryDraw | null {
+export function normalizeDraw(lottery: LotteryType, original: Record<string, any>): LotteryDraw | null {
+  const raw = semCaracteresNulos(original);
   const concurso = Number(raw.numero ?? raw.concurso);
   const brutas = raw.listaDezenas ?? raw.dezenas;
 
@@ -103,8 +127,8 @@ export function normalizeDraw(lottery: LotteryType, raw: Record<string, any>): L
       : toNumbers(raw.dezenasSegundoSorteio ?? raw.listaDezenasSegundoSorteio);
   if (segundoSorteio.length > 0) draw.dezenasSegundoSorteio = segundoSorteio;
 
-  const mesSorte = raw.mesSorte ?? raw.nomeTimeCoracaoMesSorte;
-  if (mesSorte) draw.mesSorte = String(mesSorte);
+  const mesSorte = String(raw.mesSorte ?? raw.nomeTimeCoracaoMesSorte ?? '').trim();
+  if (mesSorte) draw.mesSorte = mesSorte;
 
   const trevos = toNumbers(raw.trevos ?? raw.trevosSorteados);
   if (trevos.length > 0) draw.trevos = trevos;
@@ -127,18 +151,38 @@ export function getCachedDraws(lottery: LotteryType): LotteryDraw[] {
   }
 }
 
-function saveCachedDraws(lottery: LotteryType, draws: LotteryDraw[]): void {
+/**
+ * Guarda os concursos recentes. `foraDoBundleAcimaDe` é o último concurso da
+ * base embarcada: tudo acima dele também fica, senão os buracos preenchidos
+ * além dos 250 mais novos seriam buscados de novo a cada carga.
+ */
+function saveCachedDraws(lottery: LotteryType, draws: LotteryDraw[], foraDoBundleAcimaDe = Infinity): void {
   try {
-    const recent = draws.slice(0, LIVE_CACHE_SIZE);
+    const recent = draws.filter((draw, idx) => idx < LIVE_CACHE_SIZE || draw.concurso > foraDoBundleAcimaDe);
     localStorage.setItem(`${STORAGE_KEY_PREFIX}${lottery}`, JSON.stringify(recent));
   } catch {
     // localStorage indisponível ou sem quota — o app segue com o bundle.
   }
 }
 
+/** Apaga o cache de concursos de todas as modalidades (libera espaço para a Carteira). */
+export function clearCachedDraws(): void {
+  try {
+    const chaves: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const chave = localStorage.key(i);
+      if (chave?.startsWith(STORAGE_KEY_PREFIX)) chaves.push(chave);
+    }
+    chaves.forEach((chave) => localStorage.removeItem(chave));
+  } catch {
+    // localStorage indisponível: nada a liberar.
+  }
+}
+
 export function saveDrawToCache(lottery: LotteryType, newDraw: LotteryDraw): void {
   const current = getCachedDraws(lottery);
-  saveCachedDraws(lottery, mergeDraws(current, [newDraw]));
+  // Não corta nada do que já estava guardado: só acrescenta o concurso.
+  saveCachedDraws(lottery, mergeDraws(current, [newDraw]), -Infinity);
 }
 
 /** Une listas de concursos removendo duplicatas e mantendo a ordem decrescente. */
@@ -234,6 +278,20 @@ async function fetchConcurso(lottery: LotteryType, concurso: number): Promise<Lo
  * ------------------------------------------------------------------ */
 
 /**
+ * Concursos ausentes entre o menor conhecido e `ultimo`, do mais novo para o
+ * mais antigo.
+ */
+export function concursosFaltantes(draws: LotteryDraw[], ultimo: number): number[] {
+  const conhecidos = new Set(draws.map((draw) => draw.concurso));
+  const menor = draws.length > 0 ? Math.min(...conhecidos) : ultimo;
+  const faltantes: number[] = [];
+  for (let concurso = ultimo - 1; concurso > menor; concurso--) {
+    if (!conhecidos.has(concurso)) faltantes.push(concurso);
+  }
+  return faltantes;
+}
+
+/**
  * Devolve o histórico da modalidade combinando base embarcada, cache local e
  * fontes ao vivo. Nunca lança: se tudo falhar, o bundle ainda responde.
  */
@@ -260,8 +318,6 @@ export async function getLotteryHistory(
   // O proxy devolve o que está no banco. Se a sincronização atrasou, o
   // concurso da Carteira fica parado. A Caixa e o espelho, chamados daqui do
   // navegador, trazem o sorteio do dia e entram na frente do cache.
-  const known = draws[0]?.concurso ?? 0;
-
   let latest = await fetchLatestFromCaixa(lottery);
   if (latest) source = 'caixa';
 
@@ -276,18 +332,19 @@ export async function getLotteryHistory(
 
   const novos: LotteryDraw[] = [latest];
 
-  // Preenche os concursos que saíram enquanto o bundle envelhecia.
-  const gap = latest.concurso - known - 1;
-  if (gap > 0) {
-    const total = Math.min(gap, MAX_GAP_FETCHES);
-    for (let i = 1; i <= total; i++) {
-      const draw = await fetchConcurso(lottery, latest.concurso - i);
-      if (draw) novos.push(draw);
-    }
+  // Preenche os concursos que faltam: os que saíram enquanto o bundle
+  // envelhecia e os buracos no meio do histórico (cache e bundle de épocas
+  // diferentes). Os mais recentes primeiro; o que passar do teto fica para a
+  // próxima carga, que continua de onde esta parou.
+  const faltantes = concursosFaltantes(draws, latest.concurso).slice(0, MAX_GAP_FETCHES);
+  for (let i = 0; i < faltantes.length; i += GAP_FETCH_CONCURRENCY) {
+    const lote = faltantes.slice(i, i + GAP_FETCH_CONCURRENCY);
+    const encontrados = await Promise.all(lote.map((concurso) => fetchConcurso(lottery, concurso)));
+    for (const draw of encontrados) if (draw) novos.push(draw);
   }
 
   draws = mergeDraws(novos, draws);
-  saveCachedDraws(lottery, draws);
+  saveCachedDraws(lottery, draws, embedded[0]?.concurso ?? 0);
 
   return { lottery, draws, source, lastUpdated: new Date().toISOString() };
 }

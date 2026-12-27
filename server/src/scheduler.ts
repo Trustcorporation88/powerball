@@ -28,6 +28,8 @@ async function enviarAlerta(texto: string, log: FastifyBaseLogger): Promise<void
   try {
     await fetch(env.ALERT_WEBHOOK_URL, {
       method: "POST",
+      // Webhook travado não pode segurar o ciclo do agendador.
+      signal: AbortSignal.timeout(10_000),
       headers: { "Content-Type": "application/json" },
       // "content" é o campo do Discord e "text" o do Slack; mandar os dois
       // cobre ambos sem configuração extra.
@@ -67,9 +69,14 @@ export function iniciarAgendador(log: FastifyBaseLogger): () => void {
     return () => undefined;
   }
 
+  // `rodando` sempre volta a false no finally; como todo fetch tem timeout
+  // (lotteryData, alerta), um ciclo não fica pendurado para sempre.
   let rodando = false;
   const executar = async () => {
-    if (rodando) return;
+    if (rodando) {
+      log.warn("[agendador] ciclo anterior ainda em andamento; pulando");
+      return;
+    }
     rodando = true;
     try {
       await rodarCiclo(log);

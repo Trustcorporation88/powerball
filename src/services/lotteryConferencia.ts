@@ -50,15 +50,15 @@ export function fechamentoDasApostas(data: string | undefined): number | null {
 /**
  * Próximo concurso ainda aberto para apostas.
  *
- * Se a data do próximo sorteio já passou, o resultado dele só não chegou
- * ainda; apostar agora vale para o seguinte.
+ * Se as apostas do próximo concurso já fecharam (mesmo que o resultado ainda
+ * não tenha saído), apostar agora vale para o seguinte.
  */
 export function proximoConcursoAberto(draws: LotteryDraw[], agora = Date.now()): number | null {
   const ultimo = draws[0];
   if (!ultimo) return null;
 
-  const proximo = momentoDoSorteio(ultimo.dataProximoConcurso);
-  return proximo !== null && proximo <= agora ? ultimo.concurso + 2 : ultimo.concurso + 1;
+  const fechamento = fechamentoDasApostas(ultimo.dataProximoConcurso);
+  return fechamento !== null && fechamento <= agora ? ultimo.concurso + 2 : ultimo.concurso + 1;
 }
 
 /**
@@ -85,8 +85,14 @@ export function inferirConcursoAlvo(criadoEm: string, draws: LotteryDraw[]): num
  * já conferidos. 2: Mês da Sorte do Dia de Sorte como faixa própria.
  * 3: apostas múltiplas premiadas por aposta simples, Dupla Sena nos dois
  * sorteios e faixas oficiais da +Milionária.
+ * 4 (só Dupla Sena): guarda as dezenas acertadas no 2º sorteio.
  */
 const VERSAO_DA_REGRA = 3;
+const VERSAO_DA_REGRA_POR_MODALIDADE: Partial<Record<LotteryType, number>> = { duplasena: 4 };
+
+function versaoDaRegra(lottery: LotteryType): number {
+  return VERSAO_DA_REGRA_POR_MODALIDADE[lottery] ?? VERSAO_DA_REGRA;
+}
 
 /**
  * Prêmio bruto do bilhete: soma, faixa a faixa, das apostas simples premiadas
@@ -102,7 +108,15 @@ export function valorDoResultado(
   if (!faixas?.length || !draw.premiacoes?.length) return undefined;
 
   const ehFaixaDoMes = (descricao: string) => /m[eê]s/i.test(descricao);
-  const ordenadas = [...draw.premiacoes].sort((a, b) => a.faixa - b.faixa);
+  // A Caixa numera as faixas em sequência (Dupla Sena: 1–4 no 1º sorteio e
+  // 5–8 no 2º, conferido no concurso 3048). Se algum dia vierem numeradas
+  // repetidas (1–4 duas vezes), ordenar por número intercalaria os sorteios:
+  // nesse caso vale a ordem original da lista.
+  const numeros = draw.premiacoes.map((faixa) => faixa.faixa);
+  const numeracaoUnica = new Set(numeros).size === numeros.length;
+  const ordenadas = numeracaoUnica
+    ? [...draw.premiacoes].sort((a, b) => a.faixa - b.faixa)
+    : [...draw.premiacoes];
   const dezenas = ordenadas.filter((faixa) => !ehFaixaDoMes(faixa.descricao));
   const faixaDoMes = ordenadas.find((faixa) => ehFaixaDoMes(faixa.descricao));
   // Na Dupla Sena a Caixa publica as faixas do 1º sorteio e depois as do 2º.
@@ -164,7 +178,7 @@ export async function conferirCarteira(
     if (!game.concursoAlvo) {
       const inferido = inferirConcursoAlvo(game.createdAt, draws);
       if (inferido) {
-        game = { ...game, concursoAlvo: inferido };
+        game = { ...game, concursoAlvo: inferido, updatedAt: new Date().toISOString() };
         alterou = true;
       }
     }
@@ -173,7 +187,7 @@ export async function conferirCarteira(
     const ultimoConhecido = draws[0]?.concurso ?? 0;
     const anterior = game.checkResult;
     const jaConferido =
-      anterior?.drawNumber === alvo && (anterior.regra ?? 1) >= VERSAO_DA_REGRA;
+      anterior?.drawNumber === alvo && (anterior.regra ?? 1) >= versaoDaRegra(game.lottery);
 
     if (!alvo || jaConferido || alvo > ultimoConhecido) {
       carteira.push(game);
@@ -195,6 +209,7 @@ export async function conferirCarteira(
     const resultado = checkTicketAgainstDraw(game.numbers, draw, game.extra);
     game = {
       ...game,
+      updatedAt: new Date().toISOString(),
       checkResult: {
         drawNumber: alvo,
         hits: resultado.hits,
@@ -202,12 +217,13 @@ export async function conferirCarteira(
         isWinner: resultado.isWinner,
         prizeLabel: resultado.prizeLabel,
         secondDrawHits: resultado.secondDrawHits,
+        secondDrawHitNumbers: resultado.secondDrawHitNumbers,
         extraHit: resultado.extraHit,
         faixas: resultado.faixas,
         valorPremio: valorDoResultado(game.lottery, draw, resultado.faixas),
         drawDate: draw.data,
         conferidoEm: new Date().toISOString(),
-        regra: VERSAO_DA_REGRA,
+        regra: versaoDaRegra(game.lottery),
       },
     };
 
@@ -224,11 +240,15 @@ export async function conferirCarteira(
   return { carteira, recemConferidos, alterou };
 }
 
-/** Modalidades da carteira com bilhete esperando conferência ou sem concurso. */
+/**
+ * Modalidades da carteira com bilhete esperando conferência, sem concurso ou
+ * conferido por uma regra antiga.
+ */
 export function modalidadesPendentes(games: UserSavedGame[]): LotteryType[] {
   const pendentes = new Set<LotteryType>();
   for (const game of games) {
-    if (situacaoDoBilhete(game).tipo !== 'conferido') pendentes.add(game.lottery);
+    const desatualizado = (game.checkResult?.regra ?? 1) < versaoDaRegra(game.lottery);
+    if (situacaoDoBilhete(game).tipo !== 'conferido' || desatualizado) pendentes.add(game.lottery);
   }
   return Array.from(pendentes);
 }

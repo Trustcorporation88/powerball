@@ -15,6 +15,8 @@ interface Mensagem {
 export async function enviarEmail(mensagem: Mensagem): Promise<void> {
   const resposta = await fetch("https://api.resend.com/emails", {
     method: "POST",
+    // Sem teto, uma Resend lenta prende a requisição do "esqueci a senha".
+    signal: AbortSignal.timeout(15_000),
     headers: {
       Authorization: `Bearer ${env.RESEND_API_KEY}`,
       "Content-Type": "application/json",
