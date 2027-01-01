@@ -187,7 +187,9 @@ export async function conferirCarteira(
     const ultimoConhecido = draws[0]?.concurso ?? 0;
     const anterior = game.checkResult;
     const jaConferido =
-      anterior?.drawNumber === alvo && (anterior.regra ?? 1) >= versaoDaRegra(game.lottery);
+      anterior?.drawNumber === alvo &&
+      (anterior.regra ?? 1) >= versaoDaRegra(game.lottery) &&
+      !anterior.manual;
 
     if (!alvo || jaConferido || alvo > ultimoConhecido) {
       carteira.push(game);
@@ -206,33 +208,14 @@ export async function conferirCarteira(
       continue;
     }
 
-    const resultado = checkTicketAgainstDraw(game.numbers, draw, game.extra);
-    game = {
-      ...game,
-      updatedAt: new Date().toISOString(),
-      checkResult: {
-        drawNumber: alvo,
-        hits: resultado.hits,
-        hitNumbers: resultado.hitNumbers,
-        isWinner: resultado.isWinner,
-        prizeLabel: resultado.prizeLabel,
-        secondDrawHits: resultado.secondDrawHits,
-        secondDrawHitNumbers: resultado.secondDrawHitNumbers,
-        extraHit: resultado.extraHit,
-        faixas: resultado.faixas,
-        valorPremio: valorDoResultado(game.lottery, draw, resultado.faixas),
-        drawDate: draw.data,
-        conferidoEm: new Date().toISOString(),
-        regra: versaoDaRegra(game.lottery),
-      },
-    };
+    game = aplicarConferencia(game, draw, false);
 
     alterou = true;
     // Reconferir pela regra nova só avisa de novo quando o resultado mudou.
     const mudou =
       anterior?.drawNumber !== alvo ||
-      anterior.isWinner !== resultado.isWinner ||
-      anterior.prizeLabel !== resultado.prizeLabel;
+      anterior.isWinner !== game.checkResult?.isWinner ||
+      anterior.prizeLabel !== game.checkResult?.prizeLabel;
     if (mudou) recemConferidos.push(game);
     carteira.push(game);
   }
@@ -248,7 +231,234 @@ export function modalidadesPendentes(games: UserSavedGame[]): LotteryType[] {
   const pendentes = new Set<LotteryType>();
   for (const game of games) {
     const desatualizado = (game.checkResult?.regra ?? 1) < versaoDaRegra(game.lottery);
-    if (situacaoDoBilhete(game).tipo !== 'conferido' || desatualizado) pendentes.add(game.lottery);
+    if (situacaoDoBilhete(game).tipo !== 'conferido' || desatualizado || game.checkResult?.manual) {
+      pendentes.add(game.lottery);
+    }
   }
   return Array.from(pendentes);
+}
+
+function aplicarConferencia(game: UserSavedGame, draw: LotteryDraw, manual: boolean): UserSavedGame {
+  const resultado = checkTicketAgainstDraw(game.numbers, draw, game.extra);
+  return {
+    ...game,
+    updatedAt: new Date().toISOString(),
+    checkResult: {
+      drawNumber: draw.concurso,
+      hits: resultado.hits,
+      hitNumbers: resultado.hitNumbers,
+      isWinner: resultado.isWinner,
+      prizeLabel: resultado.prizeLabel,
+      secondDrawHits: resultado.secondDrawHits,
+      secondDrawHitNumbers: resultado.secondDrawHitNumbers,
+      extraHit: resultado.extraHit,
+      faixas: resultado.faixas,
+      valorPremio: valorDoResultado(game.lottery, draw, resultado.faixas),
+      drawDate: draw.data,
+      conferidoEm: new Date().toISOString(),
+      regra: versaoDaRegra(game.lottery),
+      ...(manual ? { manual: true } : {}),
+    },
+  };
+}
+
+export interface ResultadoDigitado {
+  concurso: string;
+  dezenas: string;
+  segundoSorteio?: string;
+  mesSorte?: string;
+  trevos?: string;
+}
+
+export type ValidacaoResultado =
+  | { ok: true; draw: LotteryDraw }
+  | { ok: false; mensagem: string };
+
+function lerNumeros(texto: string): number[] {
+  return texto
+    .split(/[^\d]+/)
+    .filter(Boolean)
+    .map(Number);
+}
+
+function validarDezenas(
+  texto: string,
+  quantidade: number,
+  minimo: number,
+  maximo: number,
+  nome: string,
+  rotulo: string,
+): { ok: true; dezenas: number[] } | { ok: false; mensagem: string } {
+  const lidas = lerNumeros(texto);
+  if (lidas.length === 0) {
+    return {
+      ok: false,
+      mensagem: `Digite ${rotulo} da ${nome}: ${quantidade} números de ${minimo} a ${maximo}.`,
+    };
+  }
+  if (lidas.length !== quantidade) {
+    return {
+      ok: false,
+      mensagem: `A ${nome} precisa de ${quantidade} ${rotulo}. Você digitou ${lidas.length}.`,
+    };
+  }
+
+  const vistas = new Set<number>();
+  for (const numero of lidas) {
+    if (!Number.isInteger(numero) || numero < minimo || numero > maximo) {
+      return {
+        ok: false,
+        mensagem: `O número ${numero} não vale na ${nome}: use ${rotulo} de ${minimo} a ${maximo}.`,
+      };
+    }
+    if (vistas.has(numero)) {
+      return {
+        ok: false,
+        mensagem: `Há números repetidos em ${rotulo}. Cada um sai uma vez só.`,
+      };
+    }
+    vistas.add(numero);
+  }
+
+  return { ok: true, dezenas: [...lidas].sort((a, b) => a - b) };
+}
+
+function normalizarMes(mes: string): string {
+  return mes.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+}
+
+/**
+ * Monta o concurso a partir do que o dono digitou. Recusa resultado
+ * incompleto ou fora da faixa da modalidade, com mensagem em português.
+ */
+export function montarResultadoDigitado(
+  lottery: LotteryType,
+  entrada: ResultadoDigitado,
+): ValidacaoResultado {
+  const config = LOTTERY_CONFIGS[lottery];
+  const concurso = Number(entrada.concurso);
+  if (!Number.isInteger(concurso) || concurso <= 0) {
+    return { ok: false, mensagem: 'Informe o número do concurso.' };
+  }
+
+  const principais = validarDezenas(
+    entrada.dezenas,
+    config.minSelection,
+    1,
+    config.totalNumbers,
+    config.name,
+    'dezenas',
+  );
+  if ('mensagem' in principais) return { ok: false, mensagem: principais.mensagem };
+
+  let dezenasSegundoSorteio: number[] | undefined;
+  if (config.hasSecondDraw) {
+    const segundo = validarDezenas(
+      entrada.segundoSorteio ?? '',
+      config.minSelection,
+      1,
+      config.totalNumbers,
+      config.name,
+      'dezenas do 2º sorteio',
+    );
+    if ('mensagem' in segundo) return { ok: false, mensagem: segundo.mensagem };
+    dezenasSegundoSorteio = segundo.dezenas;
+  }
+
+  let mesSorte: string | undefined;
+  if (config.extraField?.key === 'mesSorte') {
+    const pedido = (entrada.mesSorte ?? '').trim();
+    const oficial = config.extraField.options.find(
+      (mes) => normalizarMes(mes) === normalizarMes(pedido),
+    );
+    if (!oficial) {
+      return { ok: false, mensagem: 'Informe o Mês da Sorte do resultado.' };
+    }
+    mesSorte = oficial;
+  }
+
+  let trevos: number[] | undefined;
+  if (config.extraField?.key === 'trevos') {
+    const campo = config.extraField;
+    const lidos = validarDezenas(
+      entrada.trevos ?? '',
+      campo.minSelection,
+      1,
+      campo.options.length,
+      config.name,
+      'trevos',
+    );
+    if ('mensagem' in lidos) return { ok: false, mensagem: lidos.mensagem };
+    trevos = lidos.dezenas;
+  }
+
+  return {
+    ok: true,
+    draw: {
+      loteria: lottery,
+      concurso,
+      data: new Date().toLocaleDateString('pt-BR'),
+      dezenas: principais.dezenas,
+      dezenasSegundoSorteio,
+      mesSorte,
+      trevos,
+      acumulou: false,
+    },
+  };
+}
+
+/**
+ * Confere todos os bilhetes da modalidade ligados ao concurso digitado.
+ * Não depende da busca automática do resultado oficial.
+ */
+export function conferirCarteiraComResultado(
+  games: UserSavedGame[],
+  draw: LotteryDraw,
+): ResultadoConferencia & { conferidos: number } {
+  const recemConferidos: UserSavedGame[] = [];
+  let conferidos = 0;
+  let alterou = false;
+
+  const carteira = games.map((game) => {
+    if (game.lottery !== draw.loteria || game.concursoAlvo !== draw.concurso) return game;
+
+    const anterior = game.checkResult;
+    const conferido = aplicarConferencia(game, draw, true);
+    conferidos += 1;
+    alterou = true;
+
+    const mudou =
+      anterior?.drawNumber !== draw.concurso ||
+      anterior.isWinner !== conferido.checkResult?.isWinner ||
+      anterior.prizeLabel !== conferido.checkResult?.prizeLabel ||
+      anterior.hits !== conferido.checkResult?.hits;
+    if (mudou) recemConferidos.push(conferido);
+    return conferido;
+  });
+
+  return { carteira, recemConferidos, alterou, conferidos };
+}
+
+/** Concurso mais comum entre os bilhetes ainda sem conferência da modalidade. */
+export function concursoPadraoDaCarteira(games: UserSavedGame[], lottery: LotteryType): string {
+  const daLoteria = games.filter((game) => game.lottery === lottery && game.concursoAlvo);
+  const aguardando = daLoteria.filter((game) => situacaoDoBilhete(game).tipo !== 'conferido');
+  const fonte = aguardando.length > 0 ? aguardando : daLoteria;
+  if (fonte.length === 0) return '';
+
+  const contagem = new Map<number, number>();
+  for (const game of fonte) {
+    const concurso = game.concursoAlvo!;
+    contagem.set(concurso, (contagem.get(concurso) ?? 0) + 1);
+  }
+
+  let escolhido = fonte[0].concursoAlvo!;
+  let maior = 0;
+  for (const [concurso, quantidade] of contagem) {
+    if (quantidade > maior || (quantidade === maior && concurso > escolhido)) {
+      escolhido = concurso;
+      maior = quantidade;
+    }
+  }
+  return String(escolhido);
 }
