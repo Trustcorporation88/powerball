@@ -275,21 +275,23 @@ export type ValidacaoResultado =
   | { ok: false; mensagem: string };
 
 /**
- * Lê dezenas separadas por espaço, vírgula, ponto e vírgula ou hífen.
- * Um hífen só vale entre dois números (`05-12`). `-05` e `05-` são recusados,
- * em vez de virarem 5.
+ * Lê dezenas separadas por espaço, vírgula, ponto e vírgula ou hífen colado
+ * (`05-12`). Um hífen com espaço antes, como em `05 -12`, é sinal negativo
+ * e a entrada inteira é recusada.
  */
 function lerNumeros(texto: string): { ok: true; numeros: number[] } | { ok: false } {
   const limpo = texto.trim();
   if (!limpo) return { ok: true, numeros: [] };
   if (/[^\d\s,;-]/.test(limpo)) return { ok: false };
 
-  const semHifenSeparador = limpo.replace(/(\d)\s*-\s*(?=\d)/g, '$1 ');
-  if (semHifenSeparador.includes('-')) return { ok: false };
-
-  const partes = semHifenSeparador.split(/[\s,;]+/).filter(Boolean);
-  if (partes.length === 0 || partes.some((parte) => !/^\d+$/.test(parte))) return { ok: false };
-  return { ok: true, numeros: partes.map(Number) };
+  const partes = limpo.split(/[\s,;]+/).filter(Boolean);
+  const numeros: number[] = [];
+  for (const parte of partes) {
+    if (!/^\d+(?:-\d+)*$/.test(parte)) return { ok: false };
+    for (const pedaco of parte.split('-')) numeros.push(Number(pedaco));
+  }
+  if (numeros.length === 0) return { ok: false };
+  return { ok: true, numeros };
 }
 
 function validarDezenas(

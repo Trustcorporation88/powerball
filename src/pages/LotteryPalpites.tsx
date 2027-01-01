@@ -301,6 +301,18 @@ export default function LotteryPalpites() {
         const original = antes.get(game.id);
         if (!conferido || !original || conferido === original) return game;
         if (game.concursoAlvo && game.concursoAlvo !== conferido.concursoAlvo) return game;
+        // Inferir o concurso cria outro objeto, mas não confere o bilhete.
+        // Se o dono já ligou o mesmo concurso e digitou o resultado, mantém.
+        if (conferido.checkResult === original.checkResult) {
+          if (!game.concursoAlvo && conferido.concursoAlvo) {
+            return {
+              ...game,
+              concursoAlvo: conferido.concursoAlvo,
+              updatedAt: conferido.updatedAt ?? new Date().toISOString(),
+            };
+          }
+          return game;
+        }
         if (
           game.concursoAlvo === conferido.concursoAlvo &&
           game.checkResult?.conferidoEm === conferido.checkResult?.conferidoEm

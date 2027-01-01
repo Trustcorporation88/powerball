@@ -136,6 +136,18 @@ function validarConferenciaDigitada(): void {
   });
   check('mensagem' in negativo, 'recusa -05 em vez de transformar em 5');
 
+  const negativoNoMeio = montarResultadoDigitado('megasena', {
+    concurso: '3100',
+    dezenas: '05 -12 33 41 47 58',
+  });
+  check('mensagem' in negativoNoMeio, 'recusa -12 no meio da lista');
+
+  const negativoDepois = montarResultadoDigitado('megasena', {
+    concurso: '3100',
+    dezenas: '05 12 33 -41 47 58',
+  });
+  check('mensagem' in negativoDepois, 'recusa -41 depois de outras dezenas');
+
   const incompleto = montarResultadoDigitado('megasena', {
     concurso: '3100',
     dezenas: '05 12 33',
