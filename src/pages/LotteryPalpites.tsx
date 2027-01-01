@@ -290,13 +290,29 @@ export default function LotteryPalpites() {
       const resultado = await conferirCarteira(carteira, historicos);
       if (!resultado.alterou) return;
 
-      // A Carteira pode ter mudado durante as buscas: aplica só o concurso e
-      // a conferência sobre a versão atual.
+      // A Carteira pode ter mudado durante as buscas. Só o bilhete que esta
+      // conferência automática alterou entra na versão atual. Um bilhete que
+      // ela não mexeu fica como está, inclusive se o dono acabou de gravar
+      // o resultado digitado.
+      const antes = new Map(carteira.map((game) => [game.id, game]));
       const porId = new Map(resultado.carteira.map((game) => [game.id, game]));
       const atual = getSavedGames().map((game) => {
         const conferido = porId.get(game.id);
-        if (!conferido || conferido === game) return game;
+        const original = antes.get(game.id);
+        if (!conferido || !original || conferido === original) return game;
         if (game.concursoAlvo && game.concursoAlvo !== conferido.concursoAlvo) return game;
+        // Inferir o concurso cria outro objeto, mas não confere o bilhete.
+        // Se o dono já ligou o mesmo concurso e digitou o resultado, mantém.
+        if (conferido.checkResult === original.checkResult) {
+          if (!game.concursoAlvo && conferido.concursoAlvo) {
+            return {
+              ...game,
+              concursoAlvo: conferido.concursoAlvo,
+              updatedAt: conferido.updatedAt ?? new Date().toISOString(),
+            };
+          }
+          return game;
+        }
         if (
           game.concursoAlvo === conferido.concursoAlvo &&
           game.checkResult?.conferidoEm === conferido.checkResult?.conferidoEm
@@ -652,9 +668,15 @@ export default function LotteryPalpites() {
 
   const handleConferirComResultado = (draw: LotteryDraw) => {
     const resultado = conferirCarteiraComResultado(getSavedGames(), draw);
-    if (resultado.conferidos === 0) {
+    if (resultado.conferidos === 0 && resultado.mantidosOficiais === 0) {
       toast.error(
         `Nenhum bilhete da ${LOTTERY_CONFIGS[draw.loteria].name} está vinculado ao concurso ${draw.concurso}.`,
+      );
+      return;
+    }
+    if (resultado.conferidos === 0) {
+      toast.info(
+        `${resultado.mantidosOficiais} bilhete(s) do concurso ${draw.concurso} já tinham sido conferidos com o resultado oficial e foram mantidos.`,
       );
       return;
     }
@@ -665,6 +687,11 @@ export default function LotteryPalpites() {
     setSavedGames(resultado.carteira);
     void pushWallet(resultado.carteira);
     avisarConferidos(resultado.recemConferidos);
+    if (resultado.mantidosOficiais > 0) {
+      toast.info(
+        `${resultado.mantidosOficiais} bilhete(s) já conferido(s) com o resultado oficial foram mantidos.`,
+      );
+    }
     if (resultado.recemConferidos.length === 0) {
       toast.success(
         `${resultado.conferidos} bilhete(s) conferido(s) com o resultado do concurso ${draw.concurso}.`,

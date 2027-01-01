@@ -24,7 +24,11 @@ import {
 import { generateLotteryGames } from '@/services/lotteryGenerator';
 import { simularVolante, tamanhosDeVolante } from '@/services/lotterySimulador';
 import { calculateLotteryStats } from '@/services/lotteryHistoricalData';
-import { FechamentoPlan, LotteryDraw, LotteryType } from '@/types/lottery';
+import {
+  conferirCarteiraComResultado,
+  montarResultadoDigitado,
+} from '@/services/lotteryConferencia';
+import { FechamentoPlan, LotteryDraw, LotteryType, UserSavedGame } from '@/types/lottery';
 
 let falhas = 0;
 
@@ -95,8 +99,139 @@ function loadHistory(lottery: LotteryType): LotteryDraw[] {
     .sort((a, b) => b.concurso - a.concurso);
 }
 
+function bilheteMega(id: string, numbers: number[], extra: Partial<UserSavedGame> = {}): UserSavedGame {
+  return {
+    id,
+    lottery: 'megasena',
+    numbers,
+    strategy: 'random',
+    strategyLabel: 'Teste',
+    createdAt: '2027-01-01T00:00:00.000Z',
+    cost: 6,
+    score: 0,
+    scoreLabel: 'Regular',
+    analysis: {} as UserSavedGame['analysis'],
+    concursoAlvo: 3100,
+    ...extra,
+  };
+}
+
+/** Conferência digitada: tokens inválidos, data, resultado oficial e 217 bilhetes sem marca de aposta. */
+function validarConferenciaDigitada(): void {
+  console.log('\n### Conferência digitada da Carteira');
+
+  const comHifen = montarResultadoDigitado('megasena', {
+    concurso: '3100',
+    dezenas: '05-12-33-41-47-58',
+  });
+  check(
+    !('mensagem' in comHifen) && comHifen.draw.dezenas.join(',') === '5,12,33,41,47,58',
+    'hífen entre dezenas continua válido',
+  );
+  check(!('mensagem' in comHifen) && comHifen.draw.data === '', 'resultado digitado não grava a data de hoje');
+
+  const negativo = montarResultadoDigitado('megasena', {
+    concurso: '3100',
+    dezenas: '-05 12 33 41 47 58',
+  });
+  check('mensagem' in negativo, 'recusa -05 em vez de transformar em 5');
+
+  const negativoNoMeio = montarResultadoDigitado('megasena', {
+    concurso: '3100',
+    dezenas: '05 -12 33 41 47 58',
+  });
+  check('mensagem' in negativoNoMeio, 'recusa -12 no meio da lista');
+
+  const negativoDepois = montarResultadoDigitado('megasena', {
+    concurso: '3100',
+    dezenas: '05 12 33 -41 47 58',
+  });
+  check('mensagem' in negativoDepois, 'recusa -41 depois de outras dezenas');
+
+  const incompleto = montarResultadoDigitado('megasena', {
+    concurso: '3100',
+    dezenas: '05 12 33',
+  });
+  check('mensagem' in incompleto, 'recusa resultado incompleto');
+
+  if ('mensagem' in comHifen) return;
+
+  const oficial = bilheteMega('oficial', [5, 12, 33, 41, 47, 58], {
+    checkResult: {
+      drawNumber: 3100,
+      hits: 6,
+      hitNumbers: [5, 12, 33, 41, 47, 58],
+      isWinner: true,
+      prizeLabel: 'Sena — premiado!',
+      valorPremio: 1500000,
+      drawDate: '01/01/2027',
+      conferidoEm: '2027-01-01T21:00:00.000Z',
+    },
+  });
+  const mantido = conferirCarteiraComResultado([oficial], comHifen.draw);
+  check(
+    mantido.mantidosOficiais === 1 &&
+      mantido.conferidos === 0 &&
+      mantido.carteira[0].checkResult?.valorPremio === 1500000 &&
+      mantido.carteira[0].checkResult?.drawDate === '01/01/2027',
+    'resultado digitado mantém a conferência oficial e o valor do prêmio',
+  );
+
+  const resultado = new Set([5, 12, 33, 41, 47, 58]);
+  const bilhetes: UserSavedGame[] = [
+    bilheteMega('sena', [5, 12, 33, 41, 47, 58]),
+    bilheteMega('quina', [5, 12, 33, 41, 47, 1]),
+    bilheteMega('quadra', [5, 12, 33, 41, 1, 2]),
+  ];
+  const vistos = new Set(bilhetes.map((bilhete) => bilhete.numbers.join(',')));
+  for (let a = 1; a <= 60 && bilhetes.length < 217; a++) {
+    for (let b = a + 1; b <= 60 && bilhetes.length < 217; b++) {
+      for (let c = b + 1; c <= 60 && bilhetes.length < 217; c++) {
+        for (let d = c + 1; d <= 60 && bilhetes.length < 217; d++) {
+          for (let e = d + 1; e <= 60 && bilhetes.length < 217; e++) {
+            for (let f = e + 1; f <= 60 && bilhetes.length < 217; f++) {
+              const numbers = [a, b, c, d, e, f];
+              const chave = numbers.join(',');
+              if (vistos.has(chave)) continue;
+              const acertos = numbers.filter((numero) => resultado.has(numero)).length;
+              if (acertos >= 4) continue;
+              vistos.add(chave);
+              bilhetes.push(bilheteMega(`t${bilhetes.length}`, numbers));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const inicio = Date.now();
+  const conferencia = conferirCarteiraComResultado(bilhetes, comHifen.draw);
+  const ms = Date.now() - inicio;
+  const conferidos = conferencia.carteira.filter((bilhete) => bilhete.checkResult?.drawNumber === 3100);
+  const premiados = conferencia.carteira.filter((bilhete) => bilhete.checkResult?.isWinner);
+  check(bilhetes.length === 217, 'monta 217 bilhetes da Mega-Sena');
+  check(
+    bilhetes.every((bilhete) => !bilhete.isBet),
+    'os 217 bilhetes ficam sem marca de aposta',
+  );
+  check(conferencia.conferidos === 217 && conferidos.length === 217, 'confere os 217 bilhetes do concurso 3100');
+  check(
+    conferencia.carteira.every((bilhete) => bilhete.checkResult?.drawDate === ''),
+    'cartão da conferência digitada fica sem data inventada',
+  );
+  check(
+    premiados.length === 3 &&
+      premiados.some((bilhete) => bilhete.checkResult?.prizeLabel?.includes('Sena')) &&
+      premiados.some((bilhete) => bilhete.checkResult?.prizeLabel?.includes('Quina')) &&
+      premiados.some((bilhete) => bilhete.checkResult?.prizeLabel?.includes('Quadra')),
+    'mostra Sena, Quina e Quadra nos bilhetes premiados sem marca de aposta',
+  );
+  check(ms < 1000, `confere 217 bilhetes sem travar (${ms} ms)`);
+}
+
 async function main(): Promise<void> {
   semearAleatorio(3100);
+  validarConferenciaDigitada();
 
   for (const lottery of LOTTERY_ORDER) {
     const config = LOTTERY_CONFIGS[lottery];

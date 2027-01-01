@@ -274,11 +274,24 @@ export type ValidacaoResultado =
   | { ok: true; draw: LotteryDraw }
   | { ok: false; mensagem: string };
 
-function lerNumeros(texto: string): number[] {
-  return texto
-    .split(/[^\d]+/)
-    .filter(Boolean)
-    .map(Number);
+/**
+ * Lê dezenas separadas por espaço, vírgula, ponto e vírgula ou hífen colado
+ * (`05-12`). Um hífen com espaço antes, como em `05 -12`, é sinal negativo
+ * e a entrada inteira é recusada.
+ */
+function lerNumeros(texto: string): { ok: true; numeros: number[] } | { ok: false } {
+  const limpo = texto.trim();
+  if (!limpo) return { ok: true, numeros: [] };
+  if (/[^\d\s,;-]/.test(limpo)) return { ok: false };
+
+  const partes = limpo.split(/[\s,;]+/).filter(Boolean);
+  const numeros: number[] = [];
+  for (const parte of partes) {
+    if (!/^\d+(?:-\d+)*$/.test(parte)) return { ok: false };
+    for (const pedaco of parte.split('-')) numeros.push(Number(pedaco));
+  }
+  if (numeros.length === 0) return { ok: false };
+  return { ok: true, numeros };
 }
 
 function validarDezenas(
@@ -290,21 +303,27 @@ function validarDezenas(
   rotulo: string,
 ): { ok: true; dezenas: number[] } | { ok: false; mensagem: string } {
   const lidas = lerNumeros(texto);
-  if (lidas.length === 0) {
+  if (!lidas.ok) {
+    return {
+      ok: false,
+      mensagem: `Há um número inválido em ${rotulo}. Separe as dezenas com espaço, vírgula, ponto e vírgula ou hífen, como 05-12-33.`,
+    };
+  }
+  if (lidas.numeros.length === 0) {
     return {
       ok: false,
       mensagem: `Digite ${rotulo} da ${nome}: ${quantidade} números de ${minimo} a ${maximo}.`,
     };
   }
-  if (lidas.length !== quantidade) {
+  if (lidas.numeros.length !== quantidade) {
     return {
       ok: false,
-      mensagem: `A ${nome} precisa de ${quantidade} ${rotulo}. Você digitou ${lidas.length}.`,
+      mensagem: `A ${nome} precisa de ${quantidade} ${rotulo}. Você digitou ${lidas.numeros.length}.`,
     };
   }
 
   const vistas = new Set<number>();
-  for (const numero of lidas) {
+  for (const numero of lidas.numeros) {
     if (!Number.isInteger(numero) || numero < minimo || numero > maximo) {
       return {
         ok: false,
@@ -320,7 +339,7 @@ function validarDezenas(
     vistas.add(numero);
   }
 
-  return { ok: true, dezenas: [...lidas].sort((a, b) => a - b) };
+  return { ok: true, dezenas: [...lidas.numeros].sort((a, b) => a - b) };
 }
 
 function normalizarMes(mes: string): string {
@@ -397,7 +416,8 @@ export function montarResultadoDigitado(
     draw: {
       loteria: lottery,
       concurso,
-      data: new Date().toLocaleDateString('pt-BR'),
+      // A data da digitação não é a data do sorteio. O cartão lê bem sem ela.
+      data: '',
       dezenas: principais.dezenas,
       dezenasSegundoSorteio,
       mesSorte,
@@ -414,15 +434,23 @@ export function montarResultadoDigitado(
 export function conferirCarteiraComResultado(
   games: UserSavedGame[],
   draw: LotteryDraw,
-): ResultadoConferencia & { conferidos: number } {
+): ResultadoConferencia & { conferidos: number; mantidosOficiais: number } {
   const recemConferidos: UserSavedGame[] = [];
   let conferidos = 0;
+  let mantidosOficiais = 0;
   let alterou = false;
 
   const carteira = games.map((game) => {
     if (game.lottery !== draw.loteria || game.concursoAlvo !== draw.concurso) return game;
 
     const anterior = game.checkResult;
+    // O resultado oficial da Caixa já traz a faixa e o valor do prêmio.
+    // Digitar de novo não pode apagar essa conferência.
+    if (anterior?.drawNumber === draw.concurso && !anterior.manual) {
+      mantidosOficiais += 1;
+      return game;
+    }
+
     const conferido = aplicarConferencia(game, draw, true);
     conferidos += 1;
     alterou = true;
@@ -436,7 +464,7 @@ export function conferirCarteiraComResultado(
     return conferido;
   });
 
-  return { carteira, recemConferidos, alterou, conferidos };
+  return { carteira, recemConferidos, alterou, conferidos, mantidosOficiais };
 }
 
 /** Concurso mais comum entre os bilhetes ainda sem conferência da modalidade. */
