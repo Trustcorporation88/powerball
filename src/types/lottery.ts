@@ -239,6 +239,8 @@ export interface UserSavedGame extends GeneratedGame {
     conferidoEm?: string;
     /** Versão da regra de premiação usada na conferência. */
     regra?: number;
+    /** Conferido com o resultado digitado na Carteira, até a Caixa publicar o oficial. */
+    manual?: boolean;
     /** Faixas atingidas e quantas apostas simples caíram em cada uma. */
     faixas?: Array<{
       tier?: number;

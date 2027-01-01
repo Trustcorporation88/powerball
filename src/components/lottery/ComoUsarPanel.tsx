@@ -58,7 +58,7 @@ const PASSOS = [
     icone: CheckCircle2,
     titulo: 'Confira o resultado',
     texto:
-      'Cada jogo fica ligado ao concurso para o qual foi feito. Quando esse sorteio sai, a Carteira confere sozinha, mostra acertos, faixa e prêmio, e avisa você. Dá para trocar o concurso de um bilhete pelo botão Alterar, ou de todos de uma vez pela barra "Mudar o concurso de vários bilhetes", no topo da Carteira. Jogos feitos fora do site também entram: em "Conferir meus jogos", cole o texto, envie um arquivo ou uma foto do bilhete e veja os acertos na hora.',
+      'Cada jogo fica ligado ao concurso para o qual foi feito. Quando esse sorteio sai, a Carteira confere sozinha, mostra acertos, faixa e prêmio, e avisa você. Se o resultado ainda não chegou, digite as dezenas oficiais no quadro "Resultado do sorteio" da Carteira e clique em Conferir bilhetes deste concurso. Dá para trocar o concurso de um bilhete pelo botão Alterar, ou de todos de uma vez pela barra "Mudar o concurso de vários bilhetes", no topo da Carteira. Jogos feitos fora do site também entram: em "Conferir meus jogos", cole o texto, envie um arquivo ou uma foto do bilhete e veja os acertos na hora.',
   },
 ];
 
@@ -123,7 +123,7 @@ const ABAS: Array<{
     cor: 'text-amber-600',
     nome: 'Carteira',
     texto:
-      'Guarda os jogos salvos, confere contra o resultado oficial e exporta em texto ou CSV. É onde também fica o limite de gasto mensal.',
+      'Guarda os jogos salvos, confere contra o resultado oficial (inclusive o que você digitar) e exporta em texto ou CSV. É onde também fica o limite de gasto mensal.',
   },
 ];
 

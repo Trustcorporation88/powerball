@@ -42,6 +42,7 @@ import {
 } from '@/services/lotteryGameManager';
 import {
   conferirCarteira,
+  conferirCarteiraComResultado,
   modalidadesPendentes,
   momentoDoSorteio,
   proximoConcursoAberto,
@@ -64,6 +65,7 @@ import { GameXRayModal } from '@/components/lottery/GameXRayModal';
 import { BacktestPanel } from '@/components/lottery/BacktestPanel';
 import { BolaoPanel } from '@/components/lottery/BolaoPanel';
 import { ConferirJogosDialog } from '@/components/lottery/ConferirJogosDialog';
+import { ResultadoManualCarteira } from '@/components/lottery/ResultadoManualCarteira';
 import { ResponsibleGamingCard } from '@/components/lottery/ResponsibleGamingCard';
 import { ExtraFieldPicker } from '@/components/lottery/ExtraFieldPicker';
 import { InstallAppCard } from '@/components/lottery/InstallAppCard';
@@ -646,6 +648,28 @@ export default function LotteryPalpites() {
     void pushWallet(carteira);
     void conferirAgora();
     toast.success(`Bilhete vinculado ao concurso ${concurso}.`);
+  };
+
+  const handleConferirComResultado = (draw: LotteryDraw) => {
+    const resultado = conferirCarteiraComResultado(getSavedGames(), draw);
+    if (resultado.conferidos === 0) {
+      toast.error(
+        `Nenhum bilhete da ${LOTTERY_CONFIGS[draw.loteria].name} está vinculado ao concurso ${draw.concurso}.`,
+      );
+      return;
+    }
+    if (!replaceSavedGames(resultado.carteira)) {
+      toast.error(AVISO_CARTEIRA_CHEIA);
+      return;
+    }
+    setSavedGames(resultado.carteira);
+    void pushWallet(resultado.carteira);
+    avisarConferidos(resultado.recemConferidos);
+    if (resultado.recemConferidos.length === 0) {
+      toast.success(
+        `${resultado.conferidos} bilhete(s) conferido(s) com o resultado do concurso ${draw.concurso}.`,
+      );
+    }
   };
 
   const handleGuardarImportados = (games: GeneratedGame[]): boolean => {
@@ -1842,8 +1866,8 @@ export default function LotteryPalpites() {
                 Minha Carteira de Bilhetes ({savedGames.length})
               </h3>
               <p className="text-xs text-muted-foreground">
-                Cada bilhete é conferido contra o concurso para o qual foi feito, assim que o
-                resultado sai.
+                Cada bilhete é conferido contra o concurso para o qual foi feito. Se o resultado
+                ainda não chegou sozinho, digite as dezenas oficiais no quadro abaixo.
               </p>
             </div>
 
@@ -1934,6 +1958,11 @@ export default function LotteryPalpites() {
             </Card>
           ) : (
             <>
+            <ResultadoManualCarteira
+              lottery={selectedLottery}
+              savedGames={savedGames}
+              onConferir={handleConferirComResultado}
+            />
             <form
               className="flex flex-wrap items-center gap-2 p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-xs"
               onSubmit={(evento) => {
@@ -2120,7 +2149,7 @@ export default function LotteryPalpites() {
                               }`}
                             >
                               {check.isWinner
-                                ? `${check.prizeLabel ?? `${check.hits} acertos — premiado!`}${
+                                ? `${check.hits} acertos · ${check.prizeLabel ?? 'premiado!'}${
                                     check.valorPremio ? ` ${formatarReais(check.valorPremio)}` : ''
                                   }`
                                 : `${check.hits} acertos`}
