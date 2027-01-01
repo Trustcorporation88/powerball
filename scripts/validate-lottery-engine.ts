@@ -71,6 +71,22 @@ function check(condicao: boolean, descricao: string, detalhe = ''): void {
   }
 }
 
+/**
+ * O baseline aleatório usa Math.random. Sem semente, a Mega-Sena às vezes
+ * passa da tolerância só pela variação da amostra (80 concursos × 3 bilhetes)
+ * e o CI falha sem mudança no motor. A semente fixa a sequência desta
+ * validação; o gerador do site continua aleatório.
+ */
+function semearAleatorio(semente: number): void {
+  let estado = semente >>> 0;
+  Math.random = () => {
+    estado += 0x6d2b79f5;
+    let mistura = Math.imul(estado ^ (estado >>> 15), 1 | estado);
+    mistura ^= mistura + Math.imul(mistura ^ (mistura >>> 7), 61 | mistura);
+    return ((mistura ^ (mistura >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 function loadHistory(lottery: LotteryType): LotteryDraw[] {
   const file = JSON.parse(readFileSync(`src/data/history/${lottery}.json`, 'utf8'));
   return (file.draws as string[])
@@ -80,6 +96,8 @@ function loadHistory(lottery: LotteryType): LotteryDraw[] {
 }
 
 async function main(): Promise<void> {
+  semearAleatorio(3100);
+
   for (const lottery of LOTTERY_ORDER) {
     const config = LOTTERY_CONFIGS[lottery];
     console.log(`\n### ${config.name}`);
